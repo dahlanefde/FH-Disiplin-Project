@@ -1,0 +1,3034 @@
+import type {
+  AbsenceValue,
+  Activity,
+  AttendanceLog,
+  CountingMode,
+  MasterConfigBundle,
+  MonthlyRecapEntry,
+  PendingAttendanceItem,
+  Program,
+  Schedule,
+  ScheduleOverride,
+  ScheduleUnit,
+  ScoreSettings,
+  Student,
+  Subject,
+  UnitFilter,
+  UnitType,
+  UserProfile,
+} from '../types';
+import {
+  formatIndonesianDate,
+  formatShortIndonesianDate,
+  getLocalDateString,
+  getLocalMonthFolder,
+  getLocalTimeString,
+  isScheduleActiveOnDate,
+  parseLocalDate,
+  UNIT_LABELS,
+} from './dateUtils';
+import {
+  extractAbsenceCode,
+  getStudentGroupValue,
+  inferActivityProgramId,
+  parseAbsenceEntry,
+} from './masterConfigUtils';
+
+function hasNonEmptyGroupValue(val: string | string[] | undefined): boolean {
+  if (Array.isArray(val)) return val.some((item) => item.trim().length > 0);
+  if (typeof val === 'string') {
+    const clean = val.trim();
+    return clean.length > 0 && clean !== '-';
+  }
+  return false;
+}
+
+/**
+ * Checks whether a student should be considered active on a given YYYY-MM-DD date.
+ * - If status is 'aktif' (and status_aktif !== false): active.
+ * - If status !== 'aktif' (lulus / boyong / cuti) and `tanggal_nonaktif` is set:
+ *   * Excluded on or after `tanggal_nonaktif` (`tanggal_nonaktif <= tanggal`).
+ *   * Still included on historical dates strictly before `tanggal_nonaktif`.
+ */
+export function isStudentActiveOnDate(
+  student: Student,
+  tanggal?: string
+): boolean {
+  const lifecycleStatus =
+    student.status || (student.status_aktif === false ? 'boyong' : 'aktif');
+  if (lifecycleStatus === 'aktif' && student.status_aktif !== false) {
+    return true;
+  }
+  const nonaktifDate = (student.tanggal_nonaktif || '').trim();
+  if (
+    tanggal &&
+    nonaktifDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(nonaktifDate) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(tanggal)
+  ) {
+    return tanggal < nonaktifDate;
+  }
+  return false;
+}
+
+/**
+ * Returns the list of pesantren units a user is permitted to view & teach in.
+ */
+export function getUserAllowedUnits(user: UserProfile): UnitType[] {
+  if (Array.isArray(user.units) && user.units.length > 0) {
+    const valid = user.units.filter(
+      (u): u is UnitType => u === 'putra' || u === 'putri'
+    );
+    if (valid.length > 0) {
+      return Array.from(new Set(valid));
+    }
+  }
+  return [user.unit === 'putri' ? 'putri' : 'putra'];
+}
+
+export function canUserAccessUnit(
+  user: UserProfile,
+  unit: ScheduleUnit
+): boolean {
+  if (user.role === 'admin') return true;
+  if (unit === 'semua') return true;
+  return getUserAllowedUnits(user).includes(unit);
+}
+
+/**
+ * Returns the effective start time (HH:mm) of a schedule, falling back to its activity.
+ */
+export function getEffectiveScheduleStartTime(
+  schedule: Schedule,
+  activity?: Activity
+): string {
+  const schTime = (schedule.jam_mulai || '').trim();
+  if (schTime) return schTime;
+  const actTime = (activity?.jam_mulai || '').trim();
+  if (actTime) return actTime;
+  return '00:00';
+}
+
+/**
+ * Checks whether a schedule falls within its optional effective date window
+ * (`berlaku_mulai` <= dateStr <= `berlaku_sampai`).
+ */
+export function isScheduleWithinEffectiveDates(
+  schedule: Schedule,
+  dateStr?: string
+): boolean {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return true;
+  const start = (schedule.berlaku_mulai || '').trim();
+  if (start && /^\d{4}-\d{2}-\d{2}$/.test(start) && dateStr < start) {
+    return false;
+  }
+  const end = (schedule.berlaku_sampai || '').trim();
+  if (end && /^\d{4}-\d{2}-\d{2}$/.test(end) && dateStr > end) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Checks whether a schedule should be counted in attendance/discipline calculations
+ * on a specific historical or current date (YYYY-MM-DD).
+ * - Archived schedules WITH `berlaku_sampai` remain counted on historical dates
+ *   within [berlaku_mulai, berlaku_sampai], and stop being counted strictly after `berlaku_sampai`.
+ * - Legacy archived schedules without `berlaku_sampai` remain excluded.
+ */
+export function isScheduleCountedOnDate(
+  schedule: Schedule,
+  activity: Activity | undefined,
+  dateStr: string
+): boolean {
+  if (!activity || activity.aktif === false) return false;
+  if (schedule.aktif === false) {
+    const end = (schedule.berlaku_sampai || '').trim();
+    if (!end || !/^\d{4}-\d{2}-\d{2}$/.test(end)) return false;
+  }
+  if (!isScheduleWithinEffectiveDates(schedule, dateStr)) return false;
+  return isScheduleActiveOnDate(schedule.hari, dateStr);
+}
+
+/**
+ * Hides archived or out-of-window schedules/activities from active attendance lists
+ * while keeping historical sessions visible whenever an AttendanceLog already exists.
+ */
+export function isScheduleUsableOnDate(
+  schedule: Schedule,
+  activity: Activity | undefined,
+  existingLog?: AttendanceLog,
+  dateStr?: string
+): boolean {
+  if (existingLog) return true;
+  if (!activity) return false;
+  if (schedule.aktif === false || activity.aktif === false) return false;
+  return isScheduleWithinEffectiveDates(schedule, dateStr);
+}
+
+function matchesAllUnitProgramScope(
+  student: Student,
+  programId?: string
+): boolean {
+  const hasKelompok = hasNonEmptyGroupValue(
+    getStudentGroupValue(student, 'kelompok_belajar')
+  );
+  const hasMadin = hasNonEmptyGroupValue(
+    getStudentGroupValue(student, 'kelas_madin')
+  );
+  const hasFormal = hasNonEmptyGroupValue(
+    getStudentGroupValue(student, 'kelas_formal')
+  );
+  const hasAnyOtherCustom = Object.entries(student.groups || {}).some(
+    ([key, val]) =>
+      key !== 'kelas_formal' &&
+      key !== 'kelas_madin' &&
+      key !== 'kelompok_belajar' &&
+      hasNonEmptyGroupValue(val)
+  );
+  const hasAnyGroup = hasKelompok || hasMadin || hasFormal || hasAnyOtherCustom;
+  if (!hasAnyGroup) return true;
+
+  if (programId === 'formal') {
+    return hasFormal;
+  }
+  if (programId === 'madin') {
+    return hasMadin;
+  }
+  if (programId === 'ponpes') {
+    return hasKelompok || hasMadin || hasAnyOtherCustom;
+  }
+  return true;
+}
+
+function matchesStudentGroup(
+  student: Student,
+  categoryId: string,
+  normalizedTarget: string,
+  programId?: string
+): boolean {
+  if (categoryId === 'ALL_UNIT' || normalizedTarget === 'all') {
+    return matchesAllUnitProgramScope(student, programId);
+  }
+  const val = getStudentGroupValue(student, categoryId);
+  if (Array.isArray(val)) {
+    return val.some((item) => item.trim().toLowerCase() === normalizedTarget);
+  }
+  return val.trim().toLowerCase() === normalizedTarget;
+}
+
+/**
+ * Returns students belonging to a specific schedule + activity target.
+ * When `tanggal` is provided, respects student lifecycle `tanggal_nonaktif`
+ * so historical dates preserve inactive/graduated students while current/future dates exclude them.
+ */
+export function getStudentsForSchedule(
+  students: Student[],
+  activity: Activity | undefined,
+  schedule: Schedule,
+  tanggal?: string
+): Student[] {
+  if (!activity) return [];
+  const targetCategory =
+    schedule.target_category_id ||
+    activity.target_category_id ||
+    activity.tipe_target;
+  const normalizedTarget = schedule.target_grup.trim().toLowerCase();
+  const programId = schedule.program_id || inferActivityProgramId(activity);
+
+  return students
+    .filter((s) => {
+      if (!isStudentActiveOnDate(s, tanggal)) return false;
+      if (schedule.unit !== 'semua' && s.unit !== schedule.unit) return false;
+      return matchesStudentGroup(s, targetCategory, normalizedTarget, programId);
+    })
+    .sort((a, b) => a.nama.localeCompare(b.nama, 'id'));
+}
+
+/**
+ * Returns unique active students taught by a given teacher across ALL of their
+ * assigned schedules (any day of the week), using only cached master data (0 Firestore reads).
+ */
+export function getStudentsTaughtByTeacher(
+  students: Student[],
+  activities: Activity[],
+  schedules: Schedule[],
+  teacherUid: string
+): { students: Student[]; taughtGroups: string[] } {
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+  const teacherSchedules = schedules.filter(
+    (s) => s.guru_utama_id === teacherUid && s.aktif !== false
+  );
+
+  const studentMap = new Map<string, Student>();
+  const groupSet = new Set<string>();
+
+  for (const sch of teacherSchedules) {
+    const act = activityMap.get(sch.activity_id);
+    if (!act || act.aktif === false) continue;
+    groupSet.add(sch.target_grup);
+    const matched = getStudentsForSchedule(students, act, sch);
+    for (const st of matched) {
+      studentMap.set(st.id, st);
+    }
+  }
+
+  return {
+    students: Array.from(studentMap.values()).sort((a, b) =>
+      a.nama.localeCompare(b.nama, 'id')
+    ),
+    taughtGroups: Array.from(groupSet).sort((a, b) => a.localeCompare(b, 'id')),
+  };
+}
+
+function matchesOverrideScope(
+  override: ScheduleOverride,
+  dateStr: string,
+  activityId: string,
+  context?: { programId?: string; unit?: ScheduleUnit }
+): boolean {
+  if (override.tanggal !== dateStr) return false;
+
+  const ovProgram = (override.program_id || '').trim();
+  const programMatches =
+    !ovProgram ||
+    ovProgram === 'ALL' ||
+    (Boolean(context?.programId) && ovProgram === context!.programId);
+  if (!programMatches) return false;
+
+  const ovUnit = override.unit;
+  const unitMatches =
+    !ovUnit ||
+    ovUnit === 'ALL' ||
+    (Boolean(context?.unit) &&
+      context!.unit !== 'semua' &&
+      ovUnit === context!.unit);
+  if (!unitMatches) return false;
+
+  return override.activity_id === 'ALL' || override.activity_id === activityId;
+}
+
+/**
+ * Checks if an activity (optionally scoped by programId & unit) is overridden (holiday)
+ * on a given local YYYY-MM-DD date.
+ */
+export function findOverrideForActivity(
+  overrides: ScheduleOverride[],
+  dateStr: string,
+  activityId: string,
+  context?: { programId?: string; unit?: ScheduleUnit }
+): ScheduleOverride | undefined {
+  const allOverride = overrides.find(
+    (o) =>
+      o.activity_id === 'ALL' &&
+      matchesOverrideScope(o, dateStr, activityId, context)
+  );
+  if (allOverride) return allOverride;
+  return overrides.find((o) =>
+    matchesOverrideScope(o, dateStr, activityId, context)
+  );
+}
+
+/**
+ * Schedule-aware holiday lookup matching program_id (inferred from activity if blank),
+ * unit, and activity_id.
+ */
+export function findOverrideForSchedule(
+  overrides: ScheduleOverride[],
+  dateStr: string,
+  schedule: Schedule,
+  activity?: Activity
+): ScheduleOverride | undefined {
+  const programId =
+    schedule.program_id || (activity ? inferActivityProgramId(activity) : undefined);
+  return findOverrideForActivity(overrides, dateStr, schedule.activity_id, {
+    programId,
+    unit: schedule.unit,
+  });
+}
+
+export function getUserName(
+  users: UserProfile[],
+  uid: string | undefined
+): string {
+  if (!uid) return 'Belum ditentukan';
+  const found = users.find((u) => u.uid === uid);
+  return found ? found.nama : uid;
+}
+
+export function filterByUnit<T extends { unit: ScheduleUnit }>(
+  items: T[],
+  unitFilter: UnitFilter
+): T[] {
+  if (unitFilter === 'semua') return items;
+  return items.filter((item) => item.unit === unitFilter);
+}
+
+/**
+ * Formats clean WhatsApp daily report text ready to copy & paste.
+ */
+export function buildWhatsAppRekap(params: {
+  tanggal: string;
+  unitFilter: UnitFilter;
+  activities: Activity[];
+  schedules: Schedule[];
+  students: Student[];
+  users: UserProfile[];
+  logsBySchedule: Record<string, AttendanceLog>;
+  overrides: ScheduleOverride[];
+  activityId?: string;
+  targetGroup?: string;
+}): string {
+  const {
+    tanggal,
+    unitFilter,
+    activities,
+    schedules,
+    students,
+    users,
+    logsBySchedule,
+    overrides,
+    activityId,
+    targetGroup,
+  } = params;
+
+  const normalizedActivityId =
+    activityId && activityId !== 'semua' ? activityId : '';
+  const normalizedTargetGroup =
+    targetGroup && targetGroup !== 'semua'
+      ? targetGroup.trim().toLowerCase()
+      : '';
+
+  const activeSchedules = filterByUnit(schedules, unitFilter).filter((s) => {
+    if (!isScheduleActiveOnDate(s.hari, tanggal)) return false;
+    if (normalizedActivityId && s.activity_id !== normalizedActivityId) {
+      return false;
+    }
+    if (
+      normalizedTargetGroup &&
+      s.target_grup.trim().toLowerCase() !== normalizedTargetGroup
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const sortedActivities = [...activities].sort((a, b) =>
+    a.jam_mulai.localeCompare(b.jam_mulai)
+  );
+
+  const unitHeading =
+    unitFilter === 'semua'
+      ? 'Semua Unit (Putra & Putri)'
+      : `Unit ${UNIT_LABELS[unitFilter]}`;
+
+  const filterParts: string[] = [];
+  if (normalizedActivityId) {
+    const matchedAct = activities.find((a) => a.id === normalizedActivityId);
+    if (matchedAct) {
+      filterParts.push(`Kegiatan: ${matchedAct.nama_kegiatan}`);
+    }
+  }
+  if (normalizedTargetGroup) {
+    const matchedLabel =
+      activeSchedules[0]?.target_grup || targetGroup?.trim() || '';
+    if (matchedLabel) {
+      filterParts.push(`Kelompok: ${matchedLabel}`);
+    }
+  }
+
+  const lines: string[] = [
+    `*REKAP ABSENSI SANTRI PONDOK PESANTREN*`,
+    `Tanggal: ${formatIndonesianDate(tanggal)}`,
+    `Cakupan: ${unitHeading}`,
+  ];
+  if (filterParts.length > 0) {
+    lines.push(`Filter: ${filterParts.join(' · ')}`);
+  }
+  lines.push(``);
+
+  const globalAllDayOverride = overrides.find(
+    (o) =>
+      o.tanggal === tanggal &&
+      o.activity_id === 'ALL' &&
+      (!o.program_id || o.program_id === 'ALL') &&
+      (!o.unit || o.unit === 'ALL' || (unitFilter !== 'semua' && o.unit === unitFilter))
+  );
+  if (globalAllDayOverride) {
+    lines.push(`*STATUS: LIBUR PENUH*`);
+    lines.push(`Alasan: ${globalAllDayOverride.alasan}`);
+    return lines.join('\n');
+  }
+
+  let totalSessions = 0;
+  let completedSessions = 0;
+  let totalAbsent = 0;
+
+  for (const act of sortedActivities) {
+    const actSchedules = activeSchedules.filter((s) => {
+      if (s.activity_id !== act.id) return false;
+      return isScheduleUsableOnDate(s, act, logsBySchedule[s.id], tanggal);
+    });
+    if (actSchedules.length === 0) continue;
+
+    const allSchedulesOverridden = actSchedules.every((s) =>
+      Boolean(findOverrideForSchedule(overrides, tanggal, s, act))
+    );
+    if (allSchedulesOverridden) {
+      const sampleOverride = findOverrideForSchedule(
+        overrides,
+        tanggal,
+        actSchedules[0],
+        act
+      );
+      lines.push(
+        `*${act.nama_kegiatan}* (${act.jam_mulai || getEffectiveScheduleStartTime(actSchedules[0], act)} WIB)`
+      );
+      lines.push(`- Diliburkan: ${sampleOverride?.alasan || 'Libur'}`);
+      lines.push(``);
+      continue;
+    }
+
+    const doneCount = actSchedules.filter((s) => Boolean(logsBySchedule[s.id])).length;
+    totalSessions += actSchedules.length;
+    completedSessions += doneCount;
+
+    lines.push(
+      `*${act.nama_kegiatan}* (${act.jam_mulai || getEffectiveScheduleStartTime(actSchedules[0], act)} WIB) — ${doneCount}/${actSchedules.length} Selesai`
+    );
+
+    for (const sch of actSchedules) {
+      const log = logsBySchedule[sch.id];
+      const roster = getStudentsForSchedule(students, act, sch, tanggal);
+      const unitTag = unitFilter === 'semua' ? ` [${UNIT_LABELS[sch.unit]}]` : '';
+      const schOverride = findOverrideForSchedule(overrides, tanggal, sch, act);
+      if (schOverride) {
+        lines.push(`• ${sch.target_grup}${unitTag}: Diliburkan (${schOverride.alasan})`);
+        continue;
+      }
+
+      if (!log) {
+        lines.push(
+          `• ${sch.target_grup}${unitTag}: Belum diisi (Guru: ${getUserName(
+            users,
+            sch.guru_utama_id
+          )})`
+        );
+        continue;
+      }
+
+      const absentEntries = Object.entries(log.tidak_hadir || {});
+      totalAbsent += absentEntries.length;
+      const hadirCount = Math.max(0, roster.length - absentEntries.length);
+
+      const badalInfo = log.is_pengganti
+        ? ` | Badal: ${getUserName(users, log.guru_pengisi_id)} (${log.alasan_ganti})`
+        : '';
+
+      const catatanInfo = log.catatan?.trim()
+        ? ` | Catatan: ${log.catatan.trim()}`
+        : '';
+
+      if (absentEntries.length === 0) {
+        lines.push(
+          `• ${sch.target_grup}${unitTag}: Hadir semua (${hadirCount}/${roster.length})${badalInfo}${catatanInfo}`
+        );
+      } else {
+        const absentNames = absentEntries
+          .map(([sid, code]) => {
+            const st = students.find((x) => x.id === sid);
+            return `${st ? st.nama : sid} (${code})`;
+          })
+          .join(', ');
+        lines.push(
+          `• ${sch.target_grup}${unitTag}: Hadir ${hadirCount}/${roster.length} | Tidak hadir: ${absentNames}${badalInfo}${catatanInfo}`
+        );
+      }
+    }
+    lines.push(``);
+  }
+
+  lines.push(
+    `*Ringkasan:* ${completedSessions}/${totalSessions} sesi selesai | Total tidak hadir: ${totalAbsent} santri`
+  );
+
+  return lines.join('\n');
+}
+
+function escapeCsvCell(value: string | number): string {
+  const str = String(value ?? '');
+  if (
+    str.includes(',') ||
+    str.includes('"') ||
+    str.includes('\n') ||
+    str.includes('\r')
+  ) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function slugifyFilenameSegment(value: string): string {
+  const clean = (value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean || 'semua';
+}
+
+export function downloadCsvFile(csv: string, filename: string): void {
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * Generates UTF-8 CSV content for Admin Monitoring and Jadwal download (1 row per schedule session).
+ */
+export function buildAttendanceCsv(params: {
+  tanggal: string;
+  unitFilter: UnitFilter;
+  activities: Activity[];
+  schedules: Schedule[];
+  students: Student[];
+  users: UserProfile[];
+  logsBySchedule: Record<string, AttendanceLog>;
+  overrides: ScheduleOverride[];
+  scheduleIds?: string[];
+  activityId?: string;
+  targetGroup?: string;
+}): string {
+  const {
+    tanggal,
+    unitFilter,
+    activities,
+    schedules,
+    students,
+    users,
+    logsBySchedule,
+    overrides,
+    scheduleIds,
+    activityId,
+    targetGroup,
+  } = params;
+
+  const header = [
+    'Tanggal',
+    'Kegiatan',
+    'Jam Mulai',
+    'Unit',
+    'Target Grup',
+    'Status Sesi',
+    'Guru Terjadwal',
+    'Guru Pengisi',
+    'Badal',
+    'Alasan Badal',
+    'Total Santri',
+    'Hadir',
+    'Izin (I)',
+    'Sakit (S)',
+    'Alfa (A)',
+    'Rincian Tidak Hadir',
+    'Catatan',
+    'Waktu Kirim',
+    'Tautan Foto',
+  ];
+
+  const rows: string[][] = [header];
+  const allowedIdSet =
+    Array.isArray(scheduleIds) ? new Set(scheduleIds) : null;
+  const normalizedActivityId =
+    activityId && activityId !== 'semua' ? activityId : '';
+  const normalizedTargetGroup =
+    targetGroup && targetGroup !== 'semua'
+      ? targetGroup.trim().toLowerCase()
+      : '';
+
+  const activeSchedules = filterByUnit(schedules, unitFilter).filter((s) => {
+    if (!isScheduleActiveOnDate(s.hari, tanggal)) return false;
+    if (allowedIdSet && !allowedIdSet.has(s.id)) return false;
+    if (normalizedActivityId && s.activity_id !== normalizedActivityId) {
+      return false;
+    }
+    if (
+      normalizedTargetGroup &&
+      s.target_grup.trim().toLowerCase() !== normalizedTargetGroup
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+  const sortedSchedules = [...activeSchedules].sort((a, b) => {
+    const actA = activityMap.get(a.activity_id);
+    const actB = activityMap.get(b.activity_id);
+    const timeCmp = getEffectiveScheduleStartTime(a, actA).localeCompare(
+      getEffectiveScheduleStartTime(b, actB)
+    );
+    if (timeCmp !== 0) return timeCmp;
+    return a.target_grup.localeCompare(b.target_grup, 'id', { numeric: true });
+  });
+
+  for (const sch of sortedSchedules) {
+    const act = activityMap.get(sch.activity_id);
+    if (!act) continue;
+    const log = logsBySchedule[sch.id];
+    if (!isScheduleUsableOnDate(sch, act, log, tanggal)) continue;
+    const override = findOverrideForSchedule(overrides, tanggal, sch, act);
+    const roster = getStudentsForSchedule(students, act, sch, tanggal);
+
+    let statusSesi = 'Belum Diisi';
+    let izin = 0;
+    let sakit = 0;
+    let alfa = 0;
+    let hadir = 0;
+    let rincian = '';
+
+    if (override) {
+      statusSesi = `Diliburkan: ${override.alasan}`;
+    } else if (log) {
+      statusSesi = 'Selesai';
+      const entries = Object.entries(log.tidak_hadir || {});
+      for (const [, rawCode] of entries) {
+        const code = extractAbsenceCode(rawCode);
+        if (code === 'I') izin++;
+        if (code === 'S') sakit++;
+        if (code === 'A') alfa++;
+      }
+      hadir = Math.max(0, roster.length - entries.length);
+      rincian = entries
+        .map(([sid, code]) => {
+          const st = students.find((x) => x.id === sid);
+          return `${st ? st.nama : sid} (${code})`;
+        })
+        .join('; ');
+    }
+
+    const fotoLink =
+      log?.foto_url && log.foto_url.startsWith('http')
+        ? log.foto_url
+        : log?.foto_url
+        ? 'Tersimpan Lokal (Base64)'
+        : '';
+
+    rows.push([
+      tanggal,
+      act.nama_kegiatan,
+      getEffectiveScheduleStartTime(sch, act),
+      UNIT_LABELS[sch.unit],
+      sch.target_grup,
+      statusSesi,
+      getUserName(users, sch.guru_utama_id),
+      log ? getUserName(users, log.guru_pengisi_id) : '-',
+      log?.is_pengganti ? 'Ya' : 'Tidak',
+      log?.alasan_ganti || '',
+      String(roster.length),
+      log ? String(hadir) : '-',
+      log ? String(izin) : '-',
+      log ? String(sakit) : '-',
+      log ? String(alfa) : '-',
+      rincian,
+      log?.catatan || '',
+      log?.waktu_kirim || '',
+      fotoLink,
+    ]);
+  }
+
+  return '\uFEFF' + rows.map((r) => r.map(escapeCsvCell).join(',')).join('\n');
+}
+
+/**
+ * Generates a UTF-8 CSV (19 standard columns matching Admin Monitoring export)
+ * from locally queued offline attendance items without modifying the queue.
+ */
+export function buildPendingQueueCsv(params: {
+  pendingItems: PendingAttendanceItem[];
+  activities: Activity[];
+  schedules: Schedule[];
+  students: Student[];
+  users: UserProfile[];
+}): string {
+  const { pendingItems, activities, schedules, students, users } = params;
+
+  const header = [
+    'Tanggal',
+    'Kegiatan',
+    'Jam Mulai',
+    'Unit',
+    'Target Grup',
+    'Status Sesi',
+    'Guru Terjadwal',
+    'Guru Pengisi',
+    'Badal',
+    'Alasan Badal',
+    'Total Santri',
+    'Hadir',
+    'Izin (I)',
+    'Sakit (S)',
+    'Alfa (A)',
+    'Rincian Tidak Hadir',
+    'Catatan',
+    'Waktu Kirim',
+    'Tautan Foto',
+  ];
+
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+  const scheduleMap = new Map(schedules.map((s) => [s.id, s]));
+  const studentMap = new Map(students.map((st) => [st.id, st]));
+
+  const sortedItems = [...pendingItems].sort((a, b) => {
+    const dateCmp = a.payload.tanggal.localeCompare(b.payload.tanggal);
+    if (dateCmp !== 0) return dateCmp;
+    const jamA = activityMap.get(a.payload.activity_id)?.jam_mulai || '';
+    const jamB = activityMap.get(b.payload.activity_id)?.jam_mulai || '';
+    const jamCmp = jamA.localeCompare(jamB);
+    if (jamCmp !== 0) return jamCmp;
+    return a.queuedAt.localeCompare(b.queuedAt);
+  });
+
+  const rows: string[][] = [header];
+
+  for (const item of sortedItems) {
+    const p = item.payload;
+    const act = activityMap.get(p.activity_id);
+    const sch = scheduleMap.get(p.schedule_id);
+    const roster = act && sch ? getStudentsForSchedule(students, act, sch) : [];
+
+    const entries = Object.entries(p.tidak_hadir || {});
+    let izin = 0;
+    let sakit = 0;
+    let alfa = 0;
+    for (const [, rawCode] of entries) {
+      const code = extractAbsenceCode(rawCode);
+      if (code === 'I') izin++;
+      else if (code === 'S') sakit++;
+      else if (code === 'A') alfa++;
+    }
+
+    const totalSantri = roster.length;
+    const hadir = Math.max(0, totalSantri - entries.length);
+    const rincian = entries
+      .map(([sid, code]) => {
+        const st = studentMap.get(sid);
+        return `${st ? st.nama : sid} (${code})`;
+      })
+      .join('; ');
+
+    const resolvedUnit = p.unit || sch?.unit || 'putra';
+    const fotoLink =
+      p.foto_url && p.foto_url.startsWith('http') ? p.foto_url : '-';
+
+    rows.push([
+      p.tanggal,
+      act?.nama_kegiatan || item.activityName || p.activity_id,
+      act?.jam_mulai || '',
+      UNIT_LABELS[resolvedUnit],
+      p.target_grup,
+      'Selesai',
+      getUserName(users, p.guru_terjadwal_id),
+      p.guru_pengisi_nama || getUserName(users, p.guru_pengisi_id),
+      p.is_pengganti ? 'Ya' : 'Tidak',
+      p.is_pengganti ? p.alasan_ganti || '' : '',
+      String(totalSantri),
+      String(hadir),
+      String(izin),
+      String(sakit),
+      String(alfa),
+      rincian,
+      p.catatan || '',
+      p.waktu_kirim || item.queuedAt || '',
+      fotoLink,
+    ]);
+  }
+
+  return '\uFEFF' + rows.map((r) => r.map(escapeCsvCell).join(',')).join('\n');
+}
+
+function splitCsvLine(line: string, delimiter: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      result.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  result.push(current.trim());
+  return result.map((c) => c.replace(/^"|"$/g, '').trim());
+}
+
+/**
+ * Derives a deterministic 4-digit fallback PIN from a student's NIS
+ * (last 4 digits zero-padded, e.g. "001" -> "0001", "2025011" -> "5011").
+ */
+export function deriveDefaultPinWali(nis: string): string {
+  const clean = (nis || '').trim();
+  const digitsOnly = clean.replace(/\D/g, '');
+  const source = digitsOnly || clean;
+  if (!source) return '0000';
+  return source.slice(-4).padStart(4, '0');
+}
+
+/**
+ * Normalizes a 4-digit pin_wali string, falling back to the last 4 digits of NIS if blank.
+ */
+export function normalizePinWali(
+  rawPin: string | undefined,
+  nis: string
+): string {
+  const cleanPin = (rawPin || '').trim();
+  if (!cleanPin) return deriveDefaultPinWali(nis);
+  const digits = cleanPin.replace(/\D/g, '');
+  if (digits.length >= 4) return digits.slice(0, 4);
+  if (digits.length > 0) return digits.padStart(4, '0');
+  return deriveDefaultPinWali(nis);
+}
+
+/**
+ * Parses CSV bulk student import:
+ * - Standard 6-7 columns: NIS,Nama,KelasFormal,KelasMadin,KelompokBelajar,Unit[,PinWali]
+ * - Rekap CSV format: NIS,Nama Santri,Kelas Formal,Madrasah Diniyyah,Kelompok Belajar,Hadir,Izin,... (extra stats ignored, Unit defaults to putra)
+ * - Legacy 5-6 columns: Nama,KelasFormal,KelasMadin,KelompokBelajar,Unit[,PinWali]
+ */
+export function parseStudentsCsv(csvText: string): {
+  parsed: Student[];
+  errors: string[];
+} {
+  const cleanText = csvText.replace(/^\uFEFF/, '');
+  const lines = cleanText
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  const parsed: Student[] = [];
+  const errors: string[] = [];
+  let hasNisColumn: boolean | null = null;
+  let colMap: {
+    nis: number;
+    nama: number;
+    formal: number;
+    madin: number;
+    kelompok: number;
+    unit: number;
+    pin: number;
+  } | null = null;
+
+  lines.forEach((line, idx) => {
+    // Support comma, semicolon, and tab delimiters
+    const delimiter =
+      line.includes(';') && !line.includes(',')
+        ? ';'
+        : line.includes('\t') && !line.includes(',')
+        ? '\t'
+        : ',';
+    const cols = splitCsvLine(line, delimiter);
+    const lowerCols = cols.map((c) => c.toLowerCase());
+
+    // Detect and skip header row automatically
+    const c0 = lowerCols[0] || '';
+    const c1 = lowerCols[1] || '';
+    if (
+      idx === 0 &&
+      ((c0.includes('nis') && c1.includes('nama')) ||
+        (c0.includes('nama') && c1.includes('kelas')))
+    ) {
+      hasNisColumn = c0.includes('nis');
+      const findCol = (matcher: (h: string) => boolean) =>
+        lowerCols.findIndex(matcher);
+
+      const nisIdx = findCol((h) => h === 'nis' || h.includes('nis'));
+      const namaIdx = findCol((h) => h.includes('nama'));
+      const formalIdx = findCol((h) => h.includes('formal'));
+      const madinIdx = findCol(
+        (h) => h.includes('madin') || h.includes('diniyyah') || h.includes('diniyah')
+      );
+      const kelompokIdx = findCol(
+        (h) => h.includes('kelompok') || h.includes('halaqah') || h.includes('grup')
+      );
+      const unitIdx = findCol((h) => h === 'unit' || h.includes('unit'));
+      const pinIdx = findCol(
+        (h) =>
+          h === 'pinwali' ||
+          h === 'pin_wali' ||
+          h === 'pin' ||
+          h.includes('pin')
+      );
+
+      colMap = {
+        nis: nisIdx,
+        nama: namaIdx >= 0 ? namaIdx : hasNisColumn ? 1 : 0,
+        formal: formalIdx >= 0 ? formalIdx : hasNisColumn ? 2 : 1,
+        madin: madinIdx >= 0 ? madinIdx : hasNisColumn ? 3 : 2,
+        kelompok: kelompokIdx >= 0 ? kelompokIdx : hasNisColumn ? 4 : 3,
+        unit: unitIdx,
+        pin: pinIdx,
+      };
+      return;
+    }
+
+    if (colMap) {
+      const nama = (cols[colMap.nama] || '').trim();
+      if (!nama) {
+        errors.push(`Baris ${idx + 1}: nama santri kosong (${line})`);
+        return;
+      }
+      const resolvedNis =
+        (colMap.nis >= 0 ? (cols[colMap.nis] || '').trim() : '') ||
+        `2025${String(idx + 1).padStart(3, '0')}`;
+      const rawUnit =
+        colMap.unit >= 0 ? (cols[colMap.unit] || '').toLowerCase() : 'putra';
+      const unit: UnitType = rawUnit.includes('putri') ? 'putri' : 'putra';
+      const rawPin = colMap.pin >= 0 ? (cols[colMap.pin] || '').trim() : '';
+
+      parsed.push({
+        id: `s-${Date.now().toString(36)}-${idx}-${Math.random()
+          .toString(36)
+          .slice(2, 5)}`,
+        nis: resolvedNis,
+        pin_wali: normalizePinWali(rawPin, resolvedNis),
+        nama,
+        kelas_formal: (cols[colMap.formal] || '').trim() || '-',
+        kelas_madin: (cols[colMap.madin] || '').trim() || '-',
+        kelompok_belajar: (cols[colMap.kelompok] || '').trim() || '-',
+        unit,
+        status_aktif: true,
+      });
+      return;
+    }
+
+    // Headerless fallback
+    const useNis = hasNisColumn !== null ? hasNisColumn : cols.length >= 6;
+
+    if (useNis) {
+      if (cols.length < 5 || !cols[1]) {
+        errors.push(`Baris ${idx + 1}: format tidak lengkap (${line})`);
+        return;
+      }
+      const resolvedNis = cols[0] || `2025${String(idx + 1).padStart(3, '0')}`;
+      const rawCol5 = (cols[5] || '').trim().toLowerCase();
+      const isUnitValue =
+        rawCol5.includes('putra') || rawCol5.includes('putri');
+      const unit: UnitType =
+        isUnitValue && rawCol5.includes('putri') ? 'putri' : 'putra';
+      const rawPin =
+        isUnitValue && cols.length >= 7 ? (cols[6] || '').trim() : '';
+      parsed.push({
+        id: `s-${Date.now().toString(36)}-${idx}-${Math.random()
+          .toString(36)
+          .slice(2, 5)}`,
+        nis: resolvedNis,
+        pin_wali: normalizePinWali(rawPin, resolvedNis),
+        nama: cols[1],
+        kelas_formal: cols[2] || '-',
+        kelas_madin: cols[3] || '-',
+        kelompok_belajar: cols[4] || '-',
+        unit,
+        status_aktif: true,
+      });
+    } else {
+      if (cols.length < 4 || !cols[0]) {
+        errors.push(`Baris ${idx + 1}: format tidak lengkap (${line})`);
+        return;
+      }
+      const resolvedNis = `2025${String(idx + 1).padStart(3, '0')}`;
+      const rawUnit = (cols[4] || 'putra').toLowerCase();
+      const unit: UnitType = rawUnit.includes('putri') ? 'putri' : 'putra';
+      const rawPin = cols.length >= 6 ? (cols[5] || '').trim() : '';
+      parsed.push({
+        id: `s-${Date.now().toString(36)}-${idx}-${Math.random()
+          .toString(36)
+          .slice(2, 5)}`,
+        nis: resolvedNis,
+        pin_wali: normalizePinWali(rawPin, resolvedNis),
+        nama: cols[0],
+        kelas_formal: cols[1] || '-',
+        kelas_madin: cols[2] || '-',
+        kelompok_belajar: cols[3] || '-',
+        unit,
+        status_aktif: true,
+      });
+    }
+  });
+
+  return { parsed, errors };
+}
+
+/**
+ * Generates UTF-8 CSV (with BOM for Excel) matching the exact 7-column student
+ * import schema: NIS,Nama,KelasFormal,KelasMadin,KelompokBelajar,Unit,PinWali.
+ */
+export function buildStudentsCsv(students: Student[]): string {
+  const headers = [
+    'NIS',
+    'Nama',
+    'KelasFormal',
+    'KelasMadin',
+    'KelompokBelajar',
+    'Unit',
+    'PinWali',
+  ];
+
+  const rows: (string | number)[][] = students.map((s) => {
+    const nis = (s.nis || '').trim();
+    const pinWali = (s.pin_wali || '').trim() || deriveDefaultPinWali(nis);
+    return [
+      nis,
+      (s.nama || '').trim(),
+      (s.kelas_formal || '-').trim() || '-',
+      (s.kelas_madin || '-').trim() || '-',
+      (s.kelompok_belajar || '-').trim() || '-',
+      s.unit || 'putra',
+      pinWali,
+    ];
+  });
+
+  const csvLines = [headers, ...rows].map((row) =>
+    row.map(escapeCsvCell).join(',')
+  );
+  return '\uFEFF' + csvLines.join('\n');
+}
+
+export interface StudentDisciplineStats {
+  percentage: number | null;
+  predikat:
+    | 'Sangat Baik'
+    | 'Baik'
+    | 'Cukup'
+    | 'Perlu Pembinaan'
+    | 'Sangat Perlu Pembinaan'
+    | 'Belum ada data bulan ini'
+    | 'Belum ada data pada periode ini';
+  tone: 'emerald' | 'sky' | 'amber' | 'orange' | 'rose' | 'slate';
+  totalSessions: number;
+  hadirCount: number;
+  absentCount: number;
+  alpha: number;
+  izin: number;
+  sakit: number;
+}
+
+/**
+ * Weighted discipline calculation constants, 5-tier thresholds, and helpers (zero extra Firestore reads).
+ */
+export const DISCIPLINE_WEIGHTS = {
+  A: 1,
+  I: 0.25,
+  S: 0,
+} as const;
+
+export const DISCIPLINE_THRESHOLDS = {
+  sangatBaik: 95,
+  baik: 90,
+  cukup: 80,
+  perluPembinaan: 70,
+} as const;
+
+export const DISCIPLINE_WEIGHT_NOTE =
+  'Bobot pengurangan: Alfa 1 · Izin 0,25 · Sakit 0 (tidak mengurangi)';
+
+export const DISCIPLINE_CATEGORY_NOTE =
+  'Kategori: Sangat Baik ≥95% · Baik 90–94,9% · Cukup 80–89,9% · Pembinaan 70–79,9% · Sangat Perlu Pembinaan <70%';
+
+export function getDisciplinePercentageColorClass(
+  percentage: number | null
+): string {
+  if (percentage === null) return 'text-slate-400';
+  if (percentage >= DISCIPLINE_THRESHOLDS.sangatBaik) return 'text-emerald-700';
+  if (percentage >= DISCIPLINE_THRESHOLDS.baik) return 'text-sky-700';
+  if (percentage >= DISCIPLINE_THRESHOLDS.cukup) return 'text-amber-700';
+  if (percentage >= DISCIPLINE_THRESHOLDS.perluPembinaan) return 'text-orange-700';
+  return 'text-rose-700';
+}
+
+/**
+ * Computes weighted discipline percentage, 5-tier predikat, and color tone:
+ * - Hadir / Belum Diabsen: 0 penalty
+ * - Sakit (S): 0 penalty (udzur, does not penalize discipline score)
+ * - Izin (I): 0.25 penalty (4x Izin = 1x Alfa)
+ * - Alfa (A): 1.0 penalty (full penalty)
+ * Thresholds: >=95 Sangat Baik, 90-94.9 Baik, 80-89.9 Cukup, 70-79.9 Perlu Pembinaan, <70 Sangat Perlu Pembinaan
+ */
+export function computeWeightedDisciplineScore(params: {
+  totalSessions: number;
+  alpha: number;
+  izin: number;
+  sakit: number;
+}): {
+  percentage: number | null;
+  predikat: StudentDisciplineStats['predikat'];
+  tone: StudentDisciplineStats['tone'];
+} {
+  const { totalSessions, alpha, izin, sakit } = params;
+  if (totalSessions <= 0) {
+    return {
+      percentage: null,
+      predikat: 'Belum ada data bulan ini',
+      tone: 'slate',
+    };
+  }
+
+  const weightedPenalty =
+    alpha * DISCIPLINE_WEIGHTS.A +
+    izin * DISCIPLINE_WEIGHTS.I +
+    sakit * DISCIPLINE_WEIGHTS.S;
+  const effectiveScore = Math.max(0, totalSessions - weightedPenalty);
+  const percentage = Math.min(
+    100,
+    Math.max(0, Math.round((effectiveScore / totalSessions) * 1000) / 10)
+  );
+
+  let predikat: StudentDisciplineStats['predikat'] = 'Sangat Perlu Pembinaan';
+  let tone: StudentDisciplineStats['tone'] = 'rose';
+  if (percentage >= DISCIPLINE_THRESHOLDS.sangatBaik) {
+    predikat = 'Sangat Baik';
+    tone = 'emerald';
+  } else if (percentage >= DISCIPLINE_THRESHOLDS.baik) {
+    predikat = 'Baik';
+    tone = 'sky';
+  } else if (percentage >= DISCIPLINE_THRESHOLDS.cukup) {
+    predikat = 'Cukup';
+    tone = 'amber';
+  } else if (percentage >= DISCIPLINE_THRESHOLDS.perluPembinaan) {
+    predikat = 'Perlu Pembinaan';
+    tone = 'orange';
+  }
+
+  return { percentage, predikat, tone };
+}
+
+export function calculateStudentDisciplineStats(params: {
+  student: Student;
+  logs: AttendanceLog[];
+  activities: Activity[];
+  schedules: Schedule[];
+  overrides: ScheduleOverride[];
+  period: 'bulan_ini' | 'semua';
+  startDate?: string;
+  endDate?: string;
+  today?: string;
+  maxDate?: string;
+  currentTime?: string;
+  todayLogsBySchedule?: Record<string, AttendanceLog>;
+}): StudentDisciplineStats {
+  const {
+    student,
+    logs,
+    activities,
+    schedules,
+    overrides,
+    period,
+    startDate,
+    endDate,
+    today,
+    maxDate,
+    currentTime,
+    todayLogsBySchedule,
+  } = params;
+
+  const todayStr = today || getLocalDateString();
+  const nowTime = currentTime || getLocalTimeString();
+  const currentMonth = getLocalMonthFolder(todayStr);
+
+  const hasExplicitRange = Boolean(startDate && endDate);
+  let effectiveEndStr =
+    maxDate && maxDate < todayStr ? maxDate : todayStr;
+  if (hasExplicitRange && endDate && endDate < effectiveEndStr) {
+    effectiveEndStr = endDate;
+  }
+
+  let alpha = 0;
+  let izin = 0;
+  let sakit = 0;
+  let minLogDate = `${currentMonth}-01`;
+  const absentTodayScheduleIds = new Set<string>();
+
+  for (const log of logs) {
+    const code = extractAbsenceCode(log.tidak_hadir?.[student.id]);
+    if (!code) continue;
+    if (log.tanggal && log.tanggal > effectiveEndStr) {
+      continue;
+    }
+    if (hasExplicitRange && startDate) {
+      if (!log.tanggal || log.tanggal < startDate) {
+        continue;
+      }
+    } else if (period === 'bulan_ini' && !log.tanggal.startsWith(currentMonth)) {
+      continue;
+    }
+    if (code === 'A') alpha++;
+    else if (code === 'I') izin++;
+    else if (code === 'S') sakit++;
+
+    if (log.tanggal && log.tanggal < minLogDate) {
+      minLogDate = log.tanggal;
+    }
+    if (log.tanggal === todayStr) {
+      absentTodayScheduleIds.add(log.schedule_id);
+    }
+  }
+
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+  const matchingSchedules: Array<{ sch: Schedule; act: Activity }> = [];
+
+  for (const sch of schedules) {
+    const act = activityMap.get(sch.activity_id);
+    if (!act) continue;
+    if (getStudentsForSchedule([student], act, sch).length > 0) {
+      matchingSchedules.push({ sch, act });
+    }
+  }
+
+  const monthStart = `${currentMonth}-01`;
+  let startDateStr = hasExplicitRange && startDate ? startDate : monthStart;
+  if (!hasExplicitRange && period === 'semua' && minLogDate < monthStart) {
+    startDateStr = minLogDate;
+  }
+
+  let scheduledSessions = 0;
+
+  if (startDateStr <= effectiveEndStr) {
+    const endDateObj = parseLocalDate(effectiveEndStr);
+    const maxLookback = parseLocalDate(effectiveEndStr);
+    maxLookback.setDate(maxLookback.getDate() - 730);
+
+    let cursor = parseLocalDate(startDateStr);
+    if (cursor < maxLookback) {
+      cursor = maxLookback;
+    }
+
+    while (cursor <= endDateObj) {
+      const dateStr = getLocalDateString(cursor);
+      if (isStudentActiveOnDate(student, dateStr)) {
+        for (const { sch, act } of matchingSchedules) {
+          if (!isScheduleCountedOnDate(sch, act, dateStr)) continue;
+          if (findOverrideForSchedule(overrides, dateStr, sch, act)) continue;
+
+          if (dateStr === todayStr && !maxDate) {
+            const alreadyLoggedToday =
+              absentTodayScheduleIds.has(sch.id) ||
+              Boolean(todayLogsBySchedule?.[sch.id]);
+            const effectiveTime = getEffectiveScheduleStartTime(sch, act);
+            if (!alreadyLoggedToday && effectiveTime > nowTime) {
+              continue;
+            }
+          }
+          scheduledSessions++;
+        }
+      }
+      cursor.setDate(cursor.getDate() + 1);
+    }
+  }
+
+  const absentCount = alpha + izin + sakit;
+  const totalSessions = Math.max(scheduledSessions, absentCount);
+  const hadirCount = Math.max(0, totalSessions - absentCount);
+
+  if (totalSessions === 0) {
+    return {
+      percentage: null,
+      predikat: hasExplicitRange
+        ? 'Belum ada data pada periode ini'
+        : 'Belum ada data bulan ini',
+      tone: 'slate',
+      totalSessions: 0,
+      hadirCount: 0,
+      absentCount: 0,
+      alpha: 0,
+      izin: 0,
+      sakit: 0,
+    };
+  }
+
+  const { percentage, predikat, tone } = computeWeightedDisciplineScore({
+    totalSessions,
+    alpha,
+    izin,
+    sakit,
+  });
+
+  return {
+    percentage,
+    predikat,
+    tone,
+    totalSessions,
+    hadirCount,
+    absentCount,
+    alpha,
+    izin,
+    sakit,
+  };
+}
+
+/**
+ * Batch-computes current-month discipline stats for an entire student roster
+ * using the 1-document monthly recap (0 extra Firestore reads), guaranteeing
+ * 100% numeric parity with calculateStudentDisciplineStats(..., period: 'bulan_ini').
+ */
+export function calculateMonthlyDisciplineMap(params: {
+  students: Student[];
+  recapLogs: Record<string, MonthlyRecapEntry>;
+  activities: Activity[];
+  schedules: Schedule[];
+  overrides: ScheduleOverride[];
+  startDate?: string;
+  endDate?: string;
+  today?: string;
+  currentTime?: string;
+  todayLogsBySchedule?: Record<string, AttendanceLog>;
+}): Map<string, StudentDisciplineStats> {
+  const {
+    students,
+    recapLogs,
+    activities,
+    schedules,
+    overrides,
+    startDate,
+    endDate,
+    today,
+    currentTime,
+    todayLogsBySchedule,
+  } = params;
+
+  const todayStr = today || getLocalDateString();
+  const nowTime = currentTime || getLocalTimeString();
+  const currentMonth = getLocalMonthFolder(todayStr);
+  const hasExplicitRange = Boolean(startDate && endDate);
+  const rangeStart = startDate || `${currentMonth}-01`;
+  const effectiveEndStr =
+    endDate && endDate < todayStr ? endDate : todayStr;
+
+  // 1. Aggregate absences per student in O(logs)
+  const absenceByStudent = new Map<
+    string,
+    { alpha: number; izin: number; sakit: number; absentTodaySchedules: Set<string> }
+  >();
+
+  for (const entry of Object.values(recapLogs)) {
+    if (!entry || !entry.t) continue;
+    if (entry.t < rangeStart || entry.t > effectiveEndStr) continue;
+    if (!entry.n) continue;
+    for (const [studentId, rawCode] of Object.entries(entry.n)) {
+      const code = extractAbsenceCode(rawCode);
+      if (!code) continue;
+      let bucket = absenceByStudent.get(studentId);
+      if (!bucket) {
+        bucket = {
+          alpha: 0,
+          izin: 0,
+          sakit: 0,
+          absentTodaySchedules: new Set(),
+        };
+        absenceByStudent.set(studentId, bucket);
+      }
+      if (code === 'A') bucket.alpha++;
+      else if (code === 'I') bucket.izin++;
+      else if (code === 'S') bucket.sakit++;
+
+      if (entry.t === todayStr && entry.s) {
+        bucket.absentTodaySchedules.add(entry.s);
+      }
+    }
+  }
+
+  // 2. Precompute active session count per schedule in O(days * schedules)
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+
+  const rangeDates: string[] = [];
+  if (rangeStart <= effectiveEndStr) {
+    const endDateObj = parseLocalDate(effectiveEndStr);
+    const maxLookback = parseLocalDate(effectiveEndStr);
+    maxLookback.setDate(maxLookback.getDate() - 730);
+    let cursor = parseLocalDate(rangeStart);
+    if (cursor < maxLookback) {
+      cursor = maxLookback;
+    }
+    while (cursor <= endDateObj) {
+      rangeDates.push(getLocalDateString(cursor));
+      cursor.setDate(cursor.getDate() + 1);
+    }
+  }
+
+  const enrichedSchedules: Array<{
+    sch: Schedule;
+    targetField: Activity['tipe_target'];
+    normalizedTarget: string;
+    programId: string;
+    dueSessions: number;
+    hasFutureTodaySession: boolean;
+  }> = [];
+
+  for (const sch of schedules) {
+    const act = activityMap.get(sch.activity_id);
+    if (!act || act.aktif === false) continue;
+    if (sch.aktif === false && !(sch.berlaku_sampai || '').trim()) continue;
+
+    let dueSessions = 0;
+    let hasFutureTodaySession = false;
+    const effectiveTime = getEffectiveScheduleStartTime(sch, act);
+
+    for (const dateStr of rangeDates) {
+      if (!isScheduleCountedOnDate(sch, act, dateStr)) continue;
+      if (findOverrideForSchedule(overrides, dateStr, sch, act)) continue;
+
+      if (dateStr === todayStr && effectiveTime > nowTime) {
+        const loggedEarlyToday =
+          todayLogsBySchedule?.[sch.id]?.tanggal === todayStr;
+        if (!loggedEarlyToday) {
+          hasFutureTodaySession = true;
+          continue;
+        }
+      }
+      dueSessions++;
+    }
+
+    enrichedSchedules.push({
+      sch,
+      targetField:
+        sch.target_category_id || act.target_category_id || act.tipe_target,
+      normalizedTarget: sch.target_grup.trim().toLowerCase(),
+      programId: sch.program_id || inferActivityProgramId(act),
+      dueSessions,
+      hasFutureTodaySession,
+    });
+  }
+
+  // 3. Compute stats per student using precomputed schedule counts
+  const result = new Map<string, StudentDisciplineStats>();
+
+  for (const student of students) {
+    const bucket = absenceByStudent.get(student.id);
+    const alpha = bucket?.alpha || 0;
+    const izin = bucket?.izin || 0;
+    const sakit = bucket?.sakit || 0;
+    const absentTodaySchedules = bucket?.absentTodaySchedules;
+
+    let scheduledSessions = 0;
+    if (isStudentActiveOnDate(student, effectiveEndStr)) {
+      for (const item of enrichedSchedules) {
+        if (item.sch.unit !== 'semua' && student.unit !== item.sch.unit) {
+          continue;
+        }
+        if (
+          !matchesStudentGroup(
+            student,
+            item.targetField,
+            item.normalizedTarget,
+            item.programId
+          )
+        ) {
+          continue;
+        }
+
+        scheduledSessions += item.dueSessions;
+        if (
+          item.hasFutureTodaySession &&
+          absentTodaySchedules?.has(item.sch.id)
+        ) {
+          scheduledSessions += 1;
+        }
+      }
+    }
+
+    const absentCount = alpha + izin + sakit;
+    const totalSessions = Math.max(scheduledSessions, absentCount);
+    const hadirCount = Math.max(0, totalSessions - absentCount);
+
+    if (totalSessions === 0) {
+      result.set(student.id, {
+        percentage: null,
+        predikat: hasExplicitRange
+          ? 'Belum ada data pada periode ini'
+          : 'Belum ada data bulan ini',
+        tone: 'slate',
+        totalSessions: 0,
+        hadirCount: 0,
+        absentCount: 0,
+        alpha: 0,
+        izin: 0,
+        sakit: 0,
+      });
+      continue;
+    }
+
+    const { percentage, predikat, tone } = computeWeightedDisciplineScore({
+      totalSessions,
+      alpha,
+      izin,
+      sakit,
+    });
+
+    result.set(student.id, {
+      percentage,
+      predikat,
+      tone,
+      totalSessions,
+      hadirCount,
+      absentCount,
+      alpha,
+      izin,
+      sakit,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Formats a neat WhatsApp discipline summary report for a single student
+ * ready to send to Wali Santri or Pengurus.
+ */
+export function buildStudentDisciplineWhatsApp(params: {
+  student: Student;
+  periodLabel: string;
+  logs: AttendanceLog[];
+  activities: Activity[];
+  users: UserProfile[];
+  stats?: StudentDisciplineStats;
+}): string {
+  const { student, periodLabel, logs, activities, users, stats } = params;
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+
+  let alpha = 0;
+  let izin = 0;
+  let sakit = 0;
+
+  const statusText: Record<'I' | 'S' | 'A', string> = {
+    I: 'Izin (I)',
+    S: 'Sakit (S)',
+    A: 'Alpha (A)',
+  };
+
+  const detailLines: string[] = [];
+
+  for (const log of logs) {
+    const rawCode = log.tidak_hadir?.[student.id];
+    const code = extractAbsenceCode(rawCode);
+    if (!code) continue;
+    if (code === 'A') alpha++;
+    else if (code === 'I') izin++;
+    else if (code === 'S') sakit++;
+
+    const act = activityMap.get(log.activity_id);
+    const actName = act ? act.nama_kegiatan : log.activity_id;
+    const teacherName = getUserName(users, log.guru_pengisi_id);
+    detailLines.push(
+      `• ${formatIndonesianDate(log.tanggal)} — ${actName}: *${statusText[code]}* (Pengisi: ${teacherName})`
+    );
+  }
+
+  const lines: string[] = [
+    `*LAPORAN KEDISIPLINAN SANTRI*`,
+    `Nama: *${student.nama}*`,
+    `NIS: ${student.nis || '-'}`,
+    `Unit: ${UNIT_LABELS[student.unit]}`,
+    `Kelas Formal: ${student.kelas_formal} | Kelas Madin: ${student.kelas_madin}`,
+    `Kelompok Belajar: ${student.kelompok_belajar}`,
+    `Periode: ${periodLabel}`,
+  ];
+
+  if (stats) {
+    lines.push(
+      stats.percentage === null
+        ? `Persentase Kedisiplinan: *— (${stats.predikat})*`
+        : `Persentase Kedisiplinan: *${stats.percentage}% (${stats.predikat})* — Hadir ${stats.hadirCount} dari ${stats.totalSessions} sesi`
+    );
+    lines.push(`_${DISCIPLINE_WEIGHT_NOTE}_`);
+  }
+
+  lines.push(
+    ``,
+    `*Ringkasan Ketidakhadiran:*`,
+    `- Alpha (A): ${alpha} kali`,
+    `- Izin (I): ${izin} kali`,
+    `- Sakit (S): ${sakit} kali`,
+    ``
+  );
+
+  if (detailLines.length === 0) {
+    lines.push(`Alhamdulillah, tidak terdapat catatan ketidakhadiran pada periode ini.`);
+  } else {
+    lines.push(`*Riwayat Ketidakhadiran (${detailLines.length}):*`);
+    lines.push(...detailLines);
+  }
+
+  return lines.join('\n');
+}
+
+export type DisciplineTrendGranularity = 'harian' | 'pekanan';
+export type DisciplineTrendDirection = 'naik' | 'turun' | 'stabil' | 'belum_cukup';
+
+export interface DisciplineTrendPoint {
+  key: string;
+  shortLabel: string;
+  fullLabel: string;
+  startDate: string;
+  endDate: string;
+  percentage: number;
+  totalSessions: number;
+  hadirCount: number;
+  alpha: number;
+  izin: number;
+  sakit: number;
+  calendarDays: number;
+  isPartial?: boolean;
+}
+
+export interface DisciplineTrendSummary {
+  granularity: DisciplineTrendGranularity;
+  granularityLabel: string;
+  points: DisciplineTrendPoint[];
+  direction: DisciplineTrendDirection;
+  deltaPercentage: number | null;
+  comparisonLabel: string;
+  highestPoint: DisciplineTrendPoint | null;
+  lowestPoint: DisciplineTrendPoint | null;
+}
+
+function formatCompactDayMonth(dateStr: string): string {
+  const shortFull = formatShortIndonesianDate(dateStr); // e.g. "12 Des 2026"
+  const parts = shortFull.split(' ');
+  return parts.length >= 2 ? `${parts[0]} ${parts[1]}` : shortFull;
+}
+
+function formatCompactDateRange(startDate: string, endDate: string): string {
+  if (startDate === endDate) {
+    return formatCompactDayMonth(startDate);
+  }
+  const sParts = formatShortIndonesianDate(startDate).split(' ');
+  const eParts = formatShortIndonesianDate(endDate).split(' ');
+  if (sParts.length >= 2 && eParts.length >= 2) {
+    if (sParts[1] === eParts[1] && sParts[2] === eParts[2]) {
+      return `${sParts[0]}–${eParts[0]} ${eParts[1]}`;
+    }
+    return `${sParts[0]} ${sParts[1]}–${eParts[0]} ${eParts[1]}`;
+  }
+  return `${startDate} – ${endDate}`;
+}
+
+/**
+ * Computes in-period discipline progression (daily for <=14 calendar days,
+ * weekly 7-day blocks for >14 calendar days) strictly from already-loaded logs
+ * and master schedules (0 extra Firestore reads / 0 writes).
+ */
+export function calculateStudentDisciplineTrend(params: {
+  student: Student;
+  logs: AttendanceLog[];
+  activities: Activity[];
+  schedules: Schedule[];
+  overrides: ScheduleOverride[];
+  startDate: string;
+  endDate: string;
+  today?: string;
+  maxDate?: string;
+  currentTime?: string;
+  todayLogsBySchedule?: Record<string, AttendanceLog>;
+  programId?: string;
+  program?: Program;
+  scoreSettings?: ScoreSettings;
+}): DisciplineTrendSummary {
+  const {
+    student,
+    logs,
+    activities,
+    schedules,
+    overrides,
+    startDate,
+    endDate,
+    today,
+    maxDate,
+    currentTime,
+    todayLogsBySchedule,
+    programId,
+    program,
+    scoreSettings,
+  } = params;
+
+  const activeProgramFilter =
+    programId && programId !== 'semua' ? programId.trim() : '';
+  const isPerJp = Boolean(
+    activeProgramFilter && program?.counting_mode === 'per_jp'
+  );
+
+  const todayStr = today || getLocalDateString();
+  const nowTime = currentTime || getLocalTimeString();
+
+  let effectiveEndStr = maxDate && maxDate < todayStr ? maxDate : todayStr;
+  if (endDate && endDate < effectiveEndStr) {
+    effectiveEndStr = endDate;
+  }
+
+  if (!startDate || startDate > effectiveEndStr) {
+    return {
+      granularity: 'harian',
+      granularityLabel: 'Per Hari',
+      points: [],
+      direction: 'belum_cukup',
+      deltaPercentage: null,
+      comparisonLabel: '',
+      highestPoint: null,
+      lowestPoint: null,
+    };
+  }
+
+  // Enumerate calendar dates inside [startDate, effectiveEndStr]
+  const calendarDates: string[] = [];
+  const endDateObj = parseLocalDate(effectiveEndStr);
+  const maxLookback = parseLocalDate(effectiveEndStr);
+  maxLookback.setDate(maxLookback.getDate() - 730);
+  let cursor = parseLocalDate(startDate);
+  if (cursor < maxLookback) {
+    cursor = maxLookback;
+  }
+  while (cursor <= endDateObj) {
+    calendarDates.push(getLocalDateString(cursor));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+
+  const granularity: DisciplineTrendGranularity =
+    calendarDates.length <= 14 ? 'harian' : 'pekanan';
+  const granularityLabel = granularity === 'harian' ? 'Per Hari' : 'Per Pekan';
+
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+  const scheduleMap = new Map(schedules.map((s) => [s.id, s]));
+
+  // Aggregate absences per date in O(logs)
+  const absenceByDate = new Map<
+    string,
+    { alpha: number; izin: number; sakit: number; absentScheduleIds: Set<string> }
+  >();
+  for (const log of logs) {
+    if (!log.tanggal || log.tanggal < startDate || log.tanggal > effectiveEndStr) {
+      continue;
+    }
+    const rawVal = log.tidak_hadir?.[student.id];
+    if (!rawVal) continue;
+
+    const sch = scheduleMap.get(log.schedule_id);
+    const act = activityMap.get(log.activity_id);
+    const logProgId =
+      log.program_id?.trim() ||
+      sch?.program_id?.trim() ||
+      (act ? inferActivityProgramId(act) : 'ponpes');
+    if (activeProgramFilter && logProgId !== activeProgramFilter) {
+      continue;
+    }
+
+    const sessionWeight = isPerJp
+      ? resolveWeightPositive(log.jp_weight ?? sch?.jp_weight, 1)
+      : 1;
+    const parsed = parseAbsenceEntry(rawVal, sessionWeight);
+    if (!parsed) continue;
+
+    let bucket = absenceByDate.get(log.tanggal);
+    if (!bucket) {
+      bucket = {
+        alpha: 0,
+        izin: 0,
+        sakit: 0,
+        absentScheduleIds: new Set(),
+      };
+      absenceByDate.set(log.tanggal, bucket);
+    }
+    const addedWeight = isPerJp ? parsed.weight : 1;
+    if (parsed.code === 'A') bucket.alpha += addedWeight;
+    else if (parsed.code === 'I') bucket.izin += addedWeight;
+    else if (parsed.code === 'S') bucket.sakit += addedWeight;
+    if (log.schedule_id) {
+      bucket.absentScheduleIds.add(log.schedule_id);
+    }
+  }
+
+  // Match student's schedules once (ignoring date lifecycle here; checked per-date below)
+  const matchingSchedules: Array<{ sch: Schedule; act: Activity }> = [];
+  for (const sch of schedules) {
+    const act = activityMap.get(sch.activity_id);
+    if (!act) continue;
+    const schProgId = sch.program_id?.trim() || inferActivityProgramId(act);
+    if (activeProgramFilter && schProgId !== activeProgramFilter) continue;
+    if (
+      (sch.unit === 'semua' || student.unit === sch.unit) &&
+      matchesStudentGroup(
+        student,
+        sch.target_category_id || act.target_category_id || act.tipe_target,
+        sch.target_grup.trim().toLowerCase(),
+        schProgId
+      )
+    ) {
+      matchingSchedules.push({ sch, act });
+    }
+  }
+
+  const calcTrendPct = (
+    total: number,
+    alpha: number,
+    izin: number,
+    sakit: number
+  ): number | null => {
+    if (scoreSettings) {
+      return computeScoreFromWeights(total, sakit, izin, alpha, scoreSettings);
+    }
+    return computeWeightedDisciplineScore({
+      totalSessions: total,
+      alpha,
+      izin,
+      sakit,
+    }).percentage;
+  };
+
+  // Per-day session + absence counts
+  const dailyMetrics = calendarDates.map((dateStr) => {
+    const abs = absenceByDate.get(dateStr);
+    const alpha = abs?.alpha || 0;
+    const izin = abs?.izin || 0;
+    const sakit = abs?.sakit || 0;
+
+    let scheduledSessions = 0;
+    if (isStudentActiveOnDate(student, dateStr)) {
+      for (const { sch, act } of matchingSchedules) {
+        if (!isScheduleCountedOnDate(sch, act, dateStr)) continue;
+        if (findOverrideForSchedule(overrides, dateStr, sch, act)) continue;
+
+        if (dateStr === todayStr && !maxDate) {
+          const alreadyLoggedToday =
+            Boolean(abs?.absentScheduleIds.has(sch.id)) ||
+            Boolean(todayLogsBySchedule?.[sch.id]);
+          const effectiveTime = getEffectiveScheduleStartTime(sch, act);
+          if (!alreadyLoggedToday && effectiveTime > nowTime) {
+            continue;
+          }
+        }
+        scheduledSessions += isPerJp
+          ? resolveWeightPositive(sch.jp_weight, 1)
+          : 1;
+      }
+    }
+
+    const absentCount = alpha + izin + sakit;
+    const totalSessions = Math.max(scheduledSessions, absentCount);
+    return {
+      dateStr,
+      totalSessions,
+      alpha,
+      izin,
+      sakit,
+    };
+  });
+
+  const points: DisciplineTrendPoint[] = [];
+
+  if (granularity === 'harian') {
+    for (const day of dailyMetrics) {
+      if (day.totalSessions <= 0) continue;
+      const absentCount = day.alpha + day.izin + day.sakit;
+      const hadirCount = Math.max(0, day.totalSessions - absentCount);
+      const percentage = calcTrendPct(
+        day.totalSessions,
+        day.alpha,
+        day.izin,
+        day.sakit
+      );
+      if (percentage === null || !Number.isFinite(percentage)) continue;
+      points.push({
+        key: day.dateStr,
+        shortLabel: formatCompactDayMonth(day.dateStr),
+        fullLabel: formatIndonesianDate(day.dateStr),
+        startDate: day.dateStr,
+        endDate: day.dateStr,
+        percentage,
+        totalSessions: day.totalSessions,
+        hadirCount,
+        alpha: day.alpha,
+        izin: day.izin,
+        sakit: day.sakit,
+        calendarDays: 1,
+        isPartial: false,
+      });
+    }
+  } else {
+    // Group into 7-day blocks: Pekan 1, Pekan 2, ...
+    for (let idx = 0; idx < dailyMetrics.length; idx += 7) {
+      const slice = dailyMetrics.slice(idx, idx + 7);
+      if (slice.length === 0) continue;
+      let totalSessions = 0;
+      let alpha = 0;
+      let izin = 0;
+      let sakit = 0;
+      for (const day of slice) {
+        totalSessions += day.totalSessions;
+        alpha += day.alpha;
+        izin += day.izin;
+        sakit += day.sakit;
+      }
+      if (totalSessions <= 0) continue;
+
+      const weekNum = Math.floor(idx / 7) + 1;
+      const blockStart = slice[0].dateStr;
+      const blockEnd = slice[slice.length - 1].dateStr;
+      const absentCount = alpha + izin + sakit;
+      const hadirCount = Math.max(0, totalSessions - absentCount);
+      const percentage = calcTrendPct(totalSessions, alpha, izin, sakit);
+      if (percentage === null || !Number.isFinite(percentage)) continue;
+
+      points.push({
+        key: `week-${weekNum}-${blockStart}`,
+        shortLabel: `Pkn ${weekNum}`,
+        fullLabel: `Pekan ${weekNum} (${formatCompactDateRange(blockStart, blockEnd)})`,
+        startDate: blockStart,
+        endDate: blockEnd,
+        percentage,
+        totalSessions,
+        hadirCount,
+        alpha,
+        izin,
+        sakit,
+        calendarDays: slice.length,
+        isPartial: slice.length < 7,
+      });
+    }
+  }
+
+  let highestPoint: DisciplineTrendPoint | null = null;
+  let lowestPoint: DisciplineTrendPoint | null = null;
+  for (const pt of points) {
+    if (!highestPoint || pt.percentage >= highestPoint.percentage) {
+      highestPoint = pt;
+    }
+    if (!lowestPoint || pt.percentage <= lowestPoint.percentage) {
+      lowestPoint = pt;
+    }
+  }
+
+  if (points.length < 2) {
+    return {
+      granularity,
+      granularityLabel,
+      points,
+      direction: 'belum_cukup',
+      deltaPercentage: null,
+      comparisonLabel: '',
+      highestPoint,
+      lowestPoint,
+    };
+  }
+
+  let rawDelta = 0;
+  let comparisonLabel = '';
+
+  if (granularity === 'pekanan') {
+    const prev = points[points.length - 2];
+    const last = points[points.length - 1];
+    rawDelta = Number((last.percentage - prev.percentage).toFixed(1));
+    const lastName = last.shortLabel.replace('Pkn', 'Pekan');
+    const prevName = prev.shortLabel.replace('Pkn', 'Pekan');
+    comparisonLabel = last.isPartial
+      ? `${lastName} (berjalan, ${last.calendarDays} hari) vs ${prevName}`
+      : `${lastName} vs ${prevName}`;
+  } else {
+    const halfSize = Math.floor(points.length / 2);
+    const firstHalf = points.slice(0, halfSize);
+    const secondHalf = points.slice(points.length - halfSize);
+
+    const sumSlice = (slice: DisciplineTrendPoint[]) =>
+      slice.reduce(
+        (acc, pt) => ({
+          totalSessions: acc.totalSessions + pt.totalSessions,
+          alpha: acc.alpha + pt.alpha,
+          izin: acc.izin + pt.izin,
+          sakit: acc.sakit + pt.sakit,
+        }),
+        { totalSessions: 0, alpha: 0, izin: 0, sakit: 0 }
+      );
+
+    const firstTotals = sumSlice(firstHalf);
+    const secondTotals = sumSlice(secondHalf);
+    const firstScore = calcTrendPct(
+      firstTotals.totalSessions,
+      firstTotals.alpha,
+      firstTotals.izin,
+      firstTotals.sakit
+    );
+    const secondScore = calcTrendPct(
+      secondTotals.totalSessions,
+      secondTotals.alpha,
+      secondTotals.izin,
+      secondTotals.sakit
+    );
+    rawDelta =
+      firstScore !== null &&
+      secondScore !== null &&
+      Number.isFinite(secondScore - firstScore)
+        ? Number((secondScore - firstScore).toFixed(1))
+        : 0;
+    comparisonLabel =
+      points.length === 2
+        ? `${points[1].shortLabel} vs ${points[0].shortLabel}`
+        : 'Paruh akhir vs paruh awal';
+  }
+
+  let direction: DisciplineTrendDirection = 'stabil';
+  if (rawDelta >= 0.5) {
+    direction = 'naik';
+  } else if (rawDelta <= -0.5) {
+    direction = 'turun';
+  }
+
+  return {
+    granularity,
+    granularityLabel,
+    points,
+    direction,
+    deltaPercentage: Number.isFinite(rawDelta) ? rawDelta : null,
+    comparisonLabel,
+    highestPoint,
+    lowestPoint,
+  };
+}
+
+// ==========================================
+// MULTI-PROGRAM WEIGHTED DISCIPLINE ENGINE (FASE 3B)
+// ==========================================
+
+const DEFAULT_ENGINE_SCORE_SETTINGS: ScoreSettings = {
+  penalti_sakit: 0,
+  penalti_izin: 0.25,
+  penalti_alfa: 1,
+};
+
+function resolveWeightPositive(raw: unknown, fallback = 1): number {
+  const num = Number(raw);
+  if (Number.isFinite(num) && num > 0) {
+    return Math.min(12, Math.max(1, Math.round(num)));
+  }
+  return fallback;
+}
+
+export function formatAbsenceBadgeLabel(
+  rawVal: AbsenceValue | string | undefined,
+  sessionWeight = 1,
+  countingMode: CountingMode = 'per_kegiatan'
+): string {
+  const parsed = parseAbsenceEntry(rawVal, sessionWeight);
+  if (!parsed) return '-';
+  const names: Record<'I' | 'S' | 'A', string> = {
+    I: 'Izin',
+    S: 'Sakit',
+    A: 'Alfa',
+  };
+  if (countingMode === 'per_jp' && sessionWeight > 1) {
+    if (parsed.weight < sessionWeight) {
+      return `${names[parsed.code]} (${parsed.weight}/${sessionWeight} JP)`;
+    }
+    return `${names[parsed.code]} (${sessionWeight} JP)`;
+  }
+  if (countingMode === 'per_jp' && sessionWeight === 1) {
+    return `${names[parsed.code]} (1 JP)`;
+  }
+  return `${names[parsed.code]} (${parsed.code})`;
+}
+
+export function getProgramScoreMeta(score: number | null): {
+  predikat: string;
+  tone: StudentDisciplineStats['tone'];
+} {
+  if (score === null || !Number.isFinite(score)) {
+    return { predikat: 'Belum Ada Data', tone: 'slate' };
+  }
+  if (score >= 95) return { predikat: 'Sangat Baik', tone: 'emerald' };
+  if (score >= 85) return { predikat: 'Baik', tone: 'sky' };
+  if (score >= 75) return { predikat: 'Perlu Perhatian', tone: 'amber' };
+  return { predikat: 'Pembinaan', tone: 'rose' };
+}
+
+export function getProgramScoreColorClass(score: number | null): string {
+  if (score === null || !Number.isFinite(score)) return 'text-slate-400';
+  if (score >= 95) return 'text-emerald-700';
+  if (score >= 85) return 'text-sky-700';
+  if (score >= 75) return 'text-amber-700';
+  return 'text-rose-700';
+}
+
+export function computeScoreFromWeights(
+  totalWeight: number,
+  sakitWeight: number,
+  izinWeight: number,
+  alfaWeight: number,
+  scoreSettings?: ScoreSettings
+): number | null {
+  if (!Number.isFinite(totalWeight) || totalWeight <= 0) return null;
+  const s = scoreSettings || DEFAULT_ENGINE_SCORE_SETTINGS;
+  const pSakit = Number.isFinite(s.penalti_sakit) ? Math.max(0, s.penalti_sakit) : 0;
+  const pIzin = Number.isFinite(s.penalti_izin) ? Math.max(0, s.penalti_izin) : 0.25;
+  const pAlfa = Number.isFinite(s.penalti_alfa) ? Math.max(0, s.penalti_alfa) : 1;
+
+  const totalPenalty =
+    sakitWeight * pSakit + izinWeight * pIzin + alfaWeight * pAlfa;
+  const raw = ((totalWeight - totalPenalty) / totalWeight) * 100;
+  if (!Number.isFinite(raw)) return null;
+  return Math.min(100, Math.max(0, Math.round(raw * 10) / 10));
+}
+
+export interface SubjectAbsenceBreakdown {
+  subjectId: string;
+  subjectName: string;
+  totalWeight: number;
+  hadirWeight: number;
+  sakitWeight: number;
+  izinWeight: number;
+  alfaWeight: number;
+  score: number | null;
+}
+
+export interface StudentProgramDisciplineStats {
+  program: Program;
+  enrolled: boolean;
+  countingMode: CountingMode;
+  unitLabel: string;
+  totalWeight: number;
+  hadirWeight: number;
+  sakitWeight: number;
+  izinWeight: number;
+  alfaWeight: number;
+  absentEvents: number;
+  score: number | null;
+  predikat: string;
+  tone: StudentDisciplineStats['tone'];
+  bySubject: SubjectAbsenceBreakdown[];
+  periodLabel?: string;
+  startDate: string;
+  endDate: string;
+}
+
+export interface StudentCombinedDisciplineResult {
+  combinedScore: number | null;
+  predikat: string;
+  tone: StudentDisciplineStats['tone'];
+  followedPrograms: StudentProgramDisciplineStats[];
+  allPrograms: StudentProgramDisciplineStats[];
+  totalWeightUsed: number;
+}
+
+function enumerateRangeDates(startDate: string, endDate: string): string[] {
+  if (!startDate || !endDate || startDate > endDate) return [];
+  const dates: string[] = [];
+  const endObj = parseLocalDate(endDate);
+  const maxLookback = parseLocalDate(endDate);
+  maxLookback.setDate(maxLookback.getDate() - 730);
+  let cursor = parseLocalDate(startDate);
+  if (cursor < maxLookback) {
+    cursor = maxLookback;
+  }
+  while (cursor <= endObj) {
+    dates.push(getLocalDateString(cursor));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return dates;
+}
+
+export function calculateStudentProgramStats(params: {
+  student: Student;
+  program: Program;
+  logs?: AttendanceLog[];
+  recapLogs?: Record<string, MonthlyRecapEntry>;
+  activities: Activity[];
+  schedules: Schedule[];
+  overrides: ScheduleOverride[];
+  subjects?: Subject[];
+  scoreSettings?: ScoreSettings;
+  startDate: string;
+  endDate: string;
+  today?: string;
+  maxDate?: string;
+  currentTime?: string;
+  todayLogsBySchedule?: Record<string, AttendanceLog>;
+  periodLabel?: string;
+}): StudentProgramDisciplineStats {
+  const {
+    student,
+    program,
+    logs,
+    recapLogs,
+    activities,
+    schedules,
+    overrides,
+    subjects = [],
+    scoreSettings,
+    startDate,
+    endDate,
+    today,
+    maxDate,
+    currentTime,
+    todayLogsBySchedule,
+    periodLabel,
+  } = params;
+
+  const todayStr = today || getLocalDateString();
+  const nowTime = currentTime || getLocalTimeString();
+  let effectiveEndStr = maxDate && maxDate < todayStr ? maxDate : todayStr;
+  if (endDate && endDate < effectiveEndStr) {
+    effectiveEndStr = endDate;
+  }
+
+  const isPerJp = program.counting_mode === 'per_jp';
+  const unitLabel = program.satuan_label || (isPerJp ? 'JP' : 'Kegiatan');
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+  const scheduleMap = new Map(schedules.map((s) => [s.id, s]));
+  const subjectNameMap = new Map(subjects.map((sub) => [sub.id, sub.nama_mapel]));
+
+  // 1. Identify student's matching schedules for this program
+  const matchingSchedules: Array<{ sch: Schedule; act: Activity }> = [];
+  for (const sch of schedules) {
+    const act = activityMap.get(sch.activity_id);
+    if (!act) continue;
+    const schProgId = sch.program_id?.trim() || inferActivityProgramId(act);
+    if (schProgId !== program.id) continue;
+    if (sch.unit !== 'semua' && student.unit !== sch.unit) continue;
+    const catId =
+      sch.target_category_id || act.target_category_id || act.tipe_target;
+    if (
+      matchesStudentGroup(
+        student,
+        catId,
+        sch.target_grup.trim().toLowerCase(),
+        schProgId
+      )
+    ) {
+      matchingSchedules.push({ sch, act });
+    }
+  }
+
+  // 2. Aggregate absences strictly within this program & date range
+  let sakitWeight = 0;
+  let izinWeight = 0;
+  let alfaWeight = 0;
+  let absentEvents = 0;
+  const absentTodayScheduleIds = new Set<string>();
+  const subjectBuckets = new Map<
+    string,
+    {
+      subjectName: string;
+      scheduledWeight: number;
+      sakitWeight: number;
+      izinWeight: number;
+      alfaWeight: number;
+    }
+  >();
+
+  const ensureSubjectBucket = (subjectId: string) => {
+    let b = subjectBuckets.get(subjectId);
+    if (!b) {
+      b = {
+        subjectName: subjectNameMap.get(subjectId) || subjectId,
+        scheduledWeight: 0,
+        sakitWeight: 0,
+        izinWeight: 0,
+        alfaWeight: 0,
+      };
+      subjectBuckets.set(subjectId, b);
+    }
+    return b;
+  };
+
+  const processAbsenceRecord = (
+    tanggal: string,
+    activityId: string,
+    scheduleId: string,
+    rawVal: AbsenceValue | string | undefined,
+    explicitProgramId?: string,
+    explicitWeight?: number,
+    explicitSubjectId?: string
+  ) => {
+    if (!rawVal || !tanggal || tanggal < startDate || tanggal > effectiveEndStr) {
+      return;
+    }
+    const act = activityMap.get(activityId);
+    const sch = scheduleMap.get(scheduleId);
+    const resolvedProg =
+      explicitProgramId?.trim() ||
+      sch?.program_id?.trim() ||
+      (act ? inferActivityProgramId(act) : 'ponpes');
+    if (resolvedProg !== program.id) return;
+
+    const sessionWeight = isPerJp
+      ? resolveWeightPositive(explicitWeight ?? sch?.jp_weight, 1)
+      : 1;
+    const parsed = parseAbsenceEntry(rawVal, sessionWeight);
+    if (!parsed) return;
+
+    const w = isPerJp ? parsed.weight : 1;
+    absentEvents += 1;
+    if (parsed.code === 'S') sakitWeight += w;
+    else if (parsed.code === 'I') izinWeight += w;
+    else if (parsed.code === 'A') alfaWeight += w;
+
+    if (tanggal === todayStr && scheduleId) {
+      absentTodayScheduleIds.add(scheduleId);
+    }
+
+    const subId = (explicitSubjectId || sch?.subject_id || '').trim();
+    if (subId) {
+      const sb = ensureSubjectBucket(subId);
+      if (parsed.code === 'S') sb.sakitWeight += w;
+      else if (parsed.code === 'I') sb.izinWeight += w;
+      else if (parsed.code === 'A') sb.alfaWeight += w;
+    }
+  };
+
+  if (Array.isArray(logs)) {
+    for (const log of logs) {
+      processAbsenceRecord(
+        log.tanggal,
+        log.activity_id,
+        log.schedule_id,
+        log.tidak_hadir?.[student.id],
+        log.program_id,
+        log.jp_weight,
+        log.subject_id
+      );
+    }
+  } else if (recapLogs) {
+    for (const entry of Object.values(recapLogs)) {
+      if (!entry || !entry.n) continue;
+      processAbsenceRecord(
+        entry.t,
+        entry.a,
+        entry.s,
+        entry.n[student.id],
+        entry.p,
+        entry.w
+      );
+    }
+  }
+
+  const enrolled = matchingSchedules.length > 0 || absentEvents > 0;
+  if (!enrolled) {
+    return {
+      program,
+      enrolled: false,
+      countingMode: program.counting_mode,
+      unitLabel,
+      totalWeight: 0,
+      hadirWeight: 0,
+      sakitWeight: 0,
+      izinWeight: 0,
+      alfaWeight: 0,
+      absentEvents: 0,
+      score: null,
+      predikat: 'Tidak Diikuti',
+      tone: 'slate',
+      bySubject: [],
+      periodLabel,
+      startDate,
+      endDate: effectiveEndStr,
+    };
+  }
+
+  // 3. Calculate scheduled weights over [startDate, effectiveEndStr]
+  let scheduledWeight = 0;
+  const dates = enumerateRangeDates(startDate, effectiveEndStr);
+
+  for (const dateStr of dates) {
+    if (!isStudentActiveOnDate(student, dateStr)) continue;
+    for (const { sch, act } of matchingSchedules) {
+      if (!isScheduleCountedOnDate(sch, act, dateStr)) continue;
+      if (findOverrideForSchedule(overrides, dateStr, sch, act)) continue;
+
+      if (dateStr === todayStr && !maxDate) {
+        const alreadyLoggedToday =
+          absentTodayScheduleIds.has(sch.id) ||
+          Boolean(todayLogsBySchedule?.[sch.id]);
+        const effectiveTime = getEffectiveScheduleStartTime(sch, act);
+        if (!alreadyLoggedToday && effectiveTime > nowTime) {
+          continue;
+        }
+      }
+
+      const w = isPerJp ? resolveWeightPositive(sch.jp_weight, 1) : 1;
+      scheduledWeight += w;
+
+      const subId = (sch.subject_id || '').trim();
+      if (subId) {
+        const sb = ensureSubjectBucket(subId);
+        sb.scheduledWeight += w;
+      }
+    }
+  }
+
+  const absentWeight = sakitWeight + izinWeight + alfaWeight;
+  const totalWeight = Math.max(scheduledWeight, absentWeight);
+  const hadirWeight = Math.max(0, totalWeight - absentWeight);
+  const score = computeScoreFromWeights(
+    totalWeight,
+    sakitWeight,
+    izinWeight,
+    alfaWeight,
+    scoreSettings
+  );
+  const { predikat, tone } = getProgramScoreMeta(score);
+
+  const bySubject: SubjectAbsenceBreakdown[] = Array.from(
+    subjectBuckets.entries()
+  )
+    .map(([subjectId, sb]) => {
+      const subAbsent = sb.sakitWeight + sb.izinWeight + sb.alfaWeight;
+      const subTotal = Math.max(sb.scheduledWeight, subAbsent);
+      const subHadir = Math.max(0, subTotal - subAbsent);
+      return {
+        subjectId,
+        subjectName: sb.subjectName,
+        totalWeight: subTotal,
+        hadirWeight: subHadir,
+        sakitWeight: sb.sakitWeight,
+        izinWeight: sb.izinWeight,
+        alfaWeight: sb.alfaWeight,
+        score: computeScoreFromWeights(
+          subTotal,
+          sb.sakitWeight,
+          sb.izinWeight,
+          sb.alfaWeight,
+          scoreSettings
+        ),
+      };
+    })
+    .sort((a, b) => a.subjectName.localeCompare(b.subjectName, 'id'));
+
+  return {
+    program,
+    enrolled: true,
+    countingMode: program.counting_mode,
+    unitLabel,
+    totalWeight,
+    hadirWeight,
+    sakitWeight,
+    izinWeight,
+    alfaWeight,
+    absentEvents,
+    score,
+    predikat,
+    tone,
+    bySubject,
+    periodLabel,
+    startDate,
+    endDate: effectiveEndStr,
+  };
+}
+
+export function calculateStudentCombinedDiscipline(params: {
+  student: Student;
+  config: MasterConfigBundle;
+  logs?: AttendanceLog[];
+  recapLogs?: Record<string, MonthlyRecapEntry>;
+  activities: Activity[];
+  schedules: Schedule[];
+  overrides: ScheduleOverride[];
+  startDate?: string;
+  endDate?: string;
+  useProgramActivePeriods?: boolean;
+  today?: string;
+  maxDate?: string;
+  currentTime?: string;
+  todayLogsBySchedule?: Record<string, AttendanceLog>;
+}): StudentCombinedDisciplineResult {
+  const {
+    student,
+    config,
+    logs,
+    recapLogs,
+    activities,
+    schedules,
+    overrides,
+    startDate,
+    endDate,
+    useProgramActivePeriods = false,
+    today,
+    maxDate,
+    currentTime,
+    todayLogsBySchedule,
+  } = params;
+
+  const todayStr = today || getLocalDateString();
+  const currentMonth = getLocalMonthFolder(todayStr);
+  const fallbackStart = startDate || `${currentMonth}-01`;
+  const fallbackEnd = endDate || todayStr;
+
+  const activePrograms = (config.programs || []).filter((p) => p.aktif !== false);
+  const activePeriodByProgram = new Map<string, { start: string; end: string; nama: string }>();
+  for (const period of config.academic_periods || []) {
+    if (period.is_active && period.program_id && period.tanggal_mulai && period.tanggal_selesai) {
+      activePeriodByProgram.set(period.program_id, {
+        start: period.tanggal_mulai,
+        end: period.tanggal_selesai,
+        nama: period.nama,
+      });
+    }
+  }
+
+  const allPrograms: StudentProgramDisciplineStats[] = activePrograms.map(
+    (program) => {
+      const activePer = useProgramActivePeriods
+        ? activePeriodByProgram.get(program.id)
+        : undefined;
+      const pStart = activePer ? activePer.start : fallbackStart;
+      const pEnd = activePer ? activePer.end : fallbackEnd;
+      return calculateStudentProgramStats({
+        student,
+        program,
+        logs,
+        recapLogs,
+        activities,
+        schedules,
+        overrides,
+        subjects: config.subjects,
+        scoreSettings: config.score_settings,
+        startDate: pStart,
+        endDate: pEnd,
+        today: todayStr,
+        maxDate,
+        currentTime,
+        todayLogsBySchedule,
+        periodLabel: activePer?.nama,
+      });
+    }
+  );
+
+  const followedPrograms = allPrograms.filter((p) => p.enrolled);
+
+  // Normalized weighted average across enrolled programs that have valid scores
+  const scoredPrograms = followedPrograms.filter(
+    (p) => p.score !== null && Number.isFinite(p.score)
+  );
+
+  let weightedSum = 0;
+  let totalWeightUsed = 0;
+  for (const item of scoredPrograms) {
+    const w =
+      Number.isFinite(item.program.bobot_skor) && item.program.bobot_skor > 0
+        ? item.program.bobot_skor
+        : 0;
+    if (w > 0 && item.score !== null) {
+      weightedSum += item.score * w;
+      totalWeightUsed += w;
+    }
+  }
+
+  let combinedScore: number | null = null;
+  if (totalWeightUsed > 0) {
+    const avg = weightedSum / totalWeightUsed;
+    combinedScore = Number.isFinite(avg)
+      ? Math.min(100, Math.max(0, Math.round(avg * 10) / 10))
+      : null;
+  } else if (scoredPrograms.length > 0) {
+    // Safe fallback if all configured bobot_skor are 0
+    const avg =
+      scoredPrograms.reduce((sum, p) => sum + (p.score || 0), 0) /
+      scoredPrograms.length;
+    combinedScore = Number.isFinite(avg)
+      ? Math.min(100, Math.max(0, Math.round(avg * 10) / 10))
+      : null;
+  }
+
+  const { predikat, tone } = getProgramScoreMeta(combinedScore);
+
+  return {
+    combinedScore,
+    predikat,
+    tone,
+    followedPrograms,
+    allPrograms,
+    totalWeightUsed,
+  };
+}
+
+export interface StudentDirectoryDisciplineSummary {
+  score: number | null;
+  predikat: string;
+  tone: StudentDisciplineStats['tone'];
+  unitLabel: string;
+  totalWeight: number;
+  hadirWeight: number;
+  sakitWeight: number;
+  izinWeight: number;
+  alfaWeight: number;
+  absentEvents: number;
+  followedProgramIds: string[];
+  programScores: Array<{
+    programId: string;
+    programName: string;
+    score: number | null;
+    unitLabel: string;
+    alfaWeight: number;
+    izinWeight: number;
+    sakitWeight: number;
+  }>;
+}
+
+/**
+ * Fast batch multi-program discipline calculator for AdminStudentCheckTab student directory.
+ * Computes exact per-program & combined weighted scores for all students in O(logs + days*schedules).
+ */
+export function calculateBatchMultiProgramDisciplineMap(params: {
+  students: Student[];
+  config: MasterConfigBundle;
+  recapLogs: Record<string, MonthlyRecapEntry>;
+  activities: Activity[];
+  schedules: Schedule[];
+  overrides: ScheduleOverride[];
+  programFilter: 'semua' | string;
+  startDate?: string;
+  endDate?: string;
+  useProgramActivePeriods?: boolean;
+  today?: string;
+  currentTime?: string;
+  todayLogsBySchedule?: Record<string, AttendanceLog>;
+}): Map<string, StudentDirectoryDisciplineSummary> {
+  const {
+    students,
+    config,
+    recapLogs,
+    activities,
+    schedules,
+    overrides,
+    programFilter,
+    startDate,
+    endDate,
+    useProgramActivePeriods = false,
+    today,
+    currentTime,
+    todayLogsBySchedule,
+  } = params;
+
+  const todayStr = today || getLocalDateString();
+  const nowTime = currentTime || getLocalTimeString();
+  const currentMonth = getLocalMonthFolder(todayStr);
+  const fallbackStart = startDate || `${currentMonth}-01`;
+  const fallbackEnd =
+    endDate && endDate < todayStr ? endDate : todayStr;
+
+  const activePrograms = (config.programs || []).filter((p) => p.aktif !== false);
+  const targetPrograms =
+    programFilter && programFilter !== 'semua'
+      ? activePrograms.filter((p) => p.id === programFilter)
+      : activePrograms;
+
+  const activityMap = new Map(activities.map((a) => [a.id, a]));
+  const scheduleMap = new Map(schedules.map((s) => [s.id, s]));
+
+  // Resolve date window per program
+  const programDateRange = new Map<string, { start: string; end: string; dates: string[] }>();
+  const activePeriodMap = new Map<string, { start: string; end: string }>();
+  for (const per of config.academic_periods || []) {
+    if (per.is_active && per.program_id && per.tanggal_mulai && per.tanggal_selesai) {
+      activePeriodMap.set(per.program_id, {
+        start: per.tanggal_mulai,
+        end: per.tanggal_selesai < todayStr ? per.tanggal_selesai : todayStr,
+      });
+    }
+  }
+
+  for (const prog of targetPrograms) {
+    const activePer = useProgramActivePeriods
+      ? activePeriodMap.get(prog.id)
+      : undefined;
+    const pStart = activePer ? activePer.start : fallbackStart;
+    const pEnd = activePer ? activePer.end : fallbackEnd;
+    programDateRange.set(prog.id, {
+      start: pStart,
+      end: pEnd,
+      dates: enumerateRangeDates(pStart, pEnd),
+    });
+  }
+
+  // 1. Aggregate absences per (studentId -> programId) in O(logs)
+  const absenceMap = new Map<
+    string,
+    Map<
+      string,
+      {
+        sakitWeight: number;
+        izinWeight: number;
+        alfaWeight: number;
+        absentEvents: number;
+        absentTodaySchedules: Set<string>;
+      }
+    >
+  >();
+
+  const targetProgramMap = new Map(targetPrograms.map((p) => [p.id, p]));
+
+  for (const entry of Object.values(recapLogs)) {
+    if (!entry || !entry.t || !entry.n) continue;
+    const act = activityMap.get(entry.a);
+    const sch = scheduleMap.get(entry.s);
+    const progId =
+      entry.p?.trim() ||
+      sch?.program_id?.trim() ||
+      (act ? inferActivityProgramId(act) : 'ponpes');
+    const prog = targetProgramMap.get(progId);
+    if (!prog) continue;
+
+    const range = programDateRange.get(progId);
+    if (!range || entry.t < range.start || entry.t > range.end) continue;
+
+    const isPerJp = prog.counting_mode === 'per_jp';
+    const sessionWeight = isPerJp
+      ? resolveWeightPositive(entry.w ?? sch?.jp_weight, 1)
+      : 1;
+
+    for (const [studentId, rawVal] of Object.entries(entry.n)) {
+      const parsed = parseAbsenceEntry(rawVal, sessionWeight);
+      if (!parsed) continue;
+      const w = isPerJp ? parsed.weight : 1;
+
+      let byProg = absenceMap.get(studentId);
+      if (!byProg) {
+        byProg = new Map();
+        absenceMap.set(studentId, byProg);
+      }
+      let bucket = byProg.get(progId);
+      if (!bucket) {
+        bucket = {
+          sakitWeight: 0,
+          izinWeight: 0,
+          alfaWeight: 0,
+          absentEvents: 0,
+          absentTodaySchedules: new Set(),
+        };
+        byProg.set(progId, bucket);
+      }
+      bucket.absentEvents += 1;
+      if (parsed.code === 'S') bucket.sakitWeight += w;
+      else if (parsed.code === 'I') bucket.izinWeight += w;
+      else if (parsed.code === 'A') bucket.alfaWeight += w;
+      if (entry.t === todayStr && entry.s) {
+        bucket.absentTodaySchedules.add(entry.s);
+      }
+    }
+  }
+
+  // 2. Precompute due scheduled weight per schedule in O(days * schedules)
+  const enrichedSchedulesByProgram = new Map<
+    string,
+    Array<{
+      sch: Schedule;
+      targetField: string;
+      normalizedTarget: string;
+      dueWeight: number;
+      todayFutureWeight: number;
+    }>
+  >();
+
+  for (const prog of targetPrograms) {
+    enrichedSchedulesByProgram.set(prog.id, []);
+  }
+
+  for (const sch of schedules) {
+    const act = activityMap.get(sch.activity_id);
+    if (!act || act.aktif === false) continue;
+    if (sch.aktif === false && !(sch.berlaku_sampai || '').trim()) continue;
+    const progId = sch.program_id?.trim() || inferActivityProgramId(act);
+    const prog = targetProgramMap.get(progId);
+    if (!prog) continue;
+    const range = programDateRange.get(progId);
+    if (!range) continue;
+
+    const isPerJp = prog.counting_mode === 'per_jp';
+    const unitWeight = isPerJp ? resolveWeightPositive(sch.jp_weight, 1) : 1;
+    const effectiveTime = getEffectiveScheduleStartTime(sch, act);
+
+    let dueWeight = 0;
+    let todayFutureWeight = 0;
+
+    for (const dateStr of range.dates) {
+      if (!isScheduleCountedOnDate(sch, act, dateStr)) continue;
+      if (findOverrideForSchedule(overrides, dateStr, sch, act)) continue;
+
+      if (dateStr === todayStr && effectiveTime > nowTime) {
+        const loggedEarlyToday =
+          todayLogsBySchedule?.[sch.id]?.tanggal === todayStr;
+        if (!loggedEarlyToday) {
+          todayFutureWeight = unitWeight;
+          continue;
+        }
+      }
+      dueWeight += unitWeight;
+    }
+
+    enrichedSchedulesByProgram.get(progId)!.push({
+      sch,
+      targetField:
+        sch.target_category_id || act.target_category_id || act.tipe_target,
+      normalizedTarget: sch.target_grup.trim().toLowerCase(),
+      dueWeight,
+      todayFutureWeight,
+    });
+  }
+
+  // 3. Build directory summary per student
+  const result = new Map<string, StudentDirectoryDisciplineSummary>();
+
+  for (const student of students) {
+    const byProg = absenceMap.get(student.id);
+    const followedProgramIds: string[] = [];
+    const programScores: StudentDirectoryDisciplineSummary['programScores'] = [];
+
+    let aggTotalWeight = 0;
+    let aggHadirWeight = 0;
+    let aggSakitWeight = 0;
+    let aggIzinWeight = 0;
+    let aggAlfaWeight = 0;
+    let aggAbsentEvents = 0;
+
+    let weightedScoreSum = 0;
+    let totalBobotUsed = 0;
+    let fallbackScoreSum = 0;
+    let fallbackScoreCount = 0;
+
+    for (const prog of targetPrograms) {
+      const range = programDateRange.get(prog.id);
+      const isStudentActiveInRange = range
+        ? isStudentActiveOnDate(student, range.end)
+        : isStudentActiveOnDate(student, todayStr);
+      const absBucket = byProg?.get(prog.id);
+      const progSchedules = enrichedSchedulesByProgram.get(prog.id) || [];
+
+      let matchedAnySchedule = false;
+      let scheduledWeight = 0;
+
+      for (const item of progSchedules) {
+        if (item.sch.unit !== 'semua' && student.unit !== item.sch.unit) {
+          continue;
+        }
+        if (
+          !matchesStudentGroup(
+            student,
+            item.targetField,
+            item.normalizedTarget,
+            prog.id
+          )
+        ) {
+          continue;
+        }
+        matchedAnySchedule = true;
+        if (isStudentActiveInRange) {
+          scheduledWeight += item.dueWeight;
+          if (
+            item.todayFutureWeight > 0 &&
+            absBucket?.absentTodaySchedules.has(item.sch.id)
+          ) {
+            scheduledWeight += item.todayFutureWeight;
+          }
+        }
+      }
+
+      const sakitW = absBucket?.sakitWeight || 0;
+      const izinW = absBucket?.izinWeight || 0;
+      const alfaW = absBucket?.alfaWeight || 0;
+      const events = absBucket?.absentEvents || 0;
+      const enrolled = matchedAnySchedule || events > 0;
+      if (!enrolled) continue;
+
+      followedProgramIds.push(prog.id);
+      const absentW = sakitW + izinW + alfaW;
+      const totalW = Math.max(scheduledWeight, absentW);
+      const hadirW = Math.max(0, totalW - absentW);
+      const score = computeScoreFromWeights(
+        totalW,
+        sakitW,
+        izinW,
+        alfaW,
+        config.score_settings
+      );
+      const unitLabel =
+        prog.satuan_label ||
+        (prog.counting_mode === 'per_jp' ? 'JP' : 'Kegiatan');
+
+      programScores.push({
+        programId: prog.id,
+        programName: prog.nama,
+        score,
+        unitLabel,
+        alfaWeight: alfaW,
+        izinWeight: izinW,
+        sakitWeight: sakitW,
+      });
+
+      aggTotalWeight += totalW;
+      aggHadirWeight += hadirW;
+      aggSakitWeight += sakitW;
+      aggIzinWeight += izinW;
+      aggAlfaWeight += alfaW;
+      aggAbsentEvents += events;
+
+      if (score !== null && Number.isFinite(score)) {
+        fallbackScoreSum += score;
+        fallbackScoreCount += 1;
+        if (Number.isFinite(prog.bobot_skor) && prog.bobot_skor > 0) {
+          weightedScoreSum += score * prog.bobot_skor;
+          totalBobotUsed += prog.bobot_skor;
+        }
+      }
+    }
+
+    let finalScore: number | null = null;
+    if (programFilter !== 'semua' && programScores.length === 1) {
+      finalScore = programScores[0].score;
+    } else if (totalBobotUsed > 0) {
+      const avg = weightedScoreSum / totalBobotUsed;
+      finalScore = Number.isFinite(avg)
+        ? Math.min(100, Math.max(0, Math.round(avg * 10) / 10))
+        : null;
+    } else if (fallbackScoreCount > 0) {
+      const avg = fallbackScoreSum / fallbackScoreCount;
+      finalScore = Number.isFinite(avg)
+        ? Math.min(100, Math.max(0, Math.round(avg * 10) / 10))
+        : null;
+    }
+
+    const { predikat, tone } = getProgramScoreMeta(finalScore);
+    const resolvedUnitLabel =
+      programFilter !== 'semua' && targetPrograms[0]
+        ? targetPrograms[0].satuan_label ||
+          (targetPrograms[0].counting_mode === 'per_jp' ? 'JP' : 'Kegiatan')
+        : 'Gabungan';
+
+    result.set(student.id, {
+      score: finalScore,
+      predikat,
+      tone,
+      unitLabel: resolvedUnitLabel,
+      totalWeight: aggTotalWeight,
+      hadirWeight: aggHadirWeight,
+      sakitWeight: aggSakitWeight,
+      izinWeight: aggIzinWeight,
+      alfaWeight: aggAlfaWeight,
+      absentEvents: aggAbsentEvents,
+      followedProgramIds,
+      programScores,
+    });
+  }
+
+  return result;
+}
+
+
+

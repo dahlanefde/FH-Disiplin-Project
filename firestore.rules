@@ -1,0 +1,484 @@
+rules_version = '2';
+
+// FH Disiplin — Firestore Security Rules (Multi-Program + Bundel Hemat Kuota)
+// Catatan sebelum deploy:
+// 1. Pastikan minimal 1 akun Admin sudah ada di Firebase Authentication dan dokumen
+//    users/{uid} dengan field role == 'admin' dan status_aktif == true.
+// 2. Portal Wali (?wali=1) berjalan tanpa login akun sehingga pembacaan master_bundles
+//    (students, schedules, config, activities), activities, schedule_overrides,
+//    app_metadata, period_summaries, dan attendance_logs bersifat publik (read-only).
+// 3. Bundel `master_bundles/staff_directory` hanya dapat dibaca oleh staf aktif
+//    (Admin/Guru) untuk melindungi PII staf.
+// 4. Catatan internal guru (`catatan_internal`) TIDAK PERNAH disimpan di `attendance_logs`,
+//    melainkan khusus di `monthly_journals` yang hanya dapat diakses staf aktif.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==========================================
+    // HELPER FUNCTIONS
+    // ==========================================
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function requesterDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasActiveProfile() {
+      return isSignedIn()
+        && exists(requesterDocPath())
+        && get(requesterDocPath()).data.status_aktif != false;
+    }
+
+    function isAdmin() {
+      return hasActiveProfile()
+        && get(requesterDocPath()).data.role == 'admin';
+    }
+
+    function isActiveStaff() {
+      return hasActiveProfile()
+        && get(requesterDocPath()).data.role in ['admin', 'guru'];
+    }
+
+    // ==========================================
+    // VALIDATION BLUEPRINTS
+    // ==========================================
+
+    function isValidVersionDoc(data) {
+      return data.keys().hasAll(['data_version'])
+        && data.keys().hasOnly(['data_version'])
+        && data.data_version is int
+        && data.data_version >= 1;
+    }
+
+    function isValidBundleDoc(data) {
+      return data.keys().hasAll(['items'])
+        && data.keys().hasOnly(['items'])
+        && data.items is list
+        && data.items.size() <= 4000;
+    }
+
+    function isValidConfigBundleDoc(data) {
+      return data.keys().hasAll([
+          'programs',
+          'group_categories',
+          'subjects',
+          'academic_periods',
+          'score_settings'
+        ])
+        && data.keys().hasOnly([
+          'programs',
+          'group_categories',
+          'subjects',
+          'academic_periods',
+          'score_settings',
+          'updated_at'
+        ])
+        && data.programs is list
+        && data.programs.size() <= 50
+        && data.group_categories is list
+        && data.group_categories.size() <= 50
+        && data.subjects is list
+        && data.subjects.size() <= 500
+        && data.academic_periods is list
+        && data.academic_periods.size() <= 100
+        && data.score_settings is map
+        && (!('updated_at' in data) || (data.updated_at is string && data.updated_at.size() <= 32));
+    }
+
+    function isValidActivity(data) {
+      return data.keys().hasAll(['nama_kegiatan', 'jam_mulai', 'tipe_target'])
+        && data.keys().hasOnly([
+          'nama_kegiatan',
+          'jam_mulai',
+          'tipe_target',
+          'program_id',
+          'mode',
+          'target_category_id',
+          'mode_jurnal',
+          'jurnal_fields',
+          'wajib_foto',
+          'guru_fleksibel',
+          'aktif'
+        ])
+        && data.nama_kegiatan is string
+        && data.nama_kegiatan.size() >= 1
+        && data.nama_kegiatan.size() <= 120
+        && data.jam_mulai is string
+        && (data.jam_mulai == '' || (data.jam_mulai.size() == 5 && data.jam_mulai.matches('^[0-2][0-9]:[0-5][0-9]$')))
+        && data.tipe_target is string
+        && data.tipe_target.size() >= 1
+        && data.tipe_target.size() <= 64
+        && (!('program_id' in data) || (data.program_id is string && data.program_id.size() >= 1 && data.program_id.size() <= 64))
+        && (!('mode' in data) || data.mode in ['kbm', 'non_kbm'])
+        && (!('target_category_id' in data) || (data.target_category_id is string && data.target_category_id.size() >= 1 && data.target_category_id.size() <= 64))
+        && (!('mode_jurnal' in data) || data.mode_jurnal in ['off', 'opsional', 'wajib'])
+        && (!('jurnal_fields' in data) || data.jurnal_fields is map)
+        && (!('wajib_foto' in data) || data.wajib_foto is bool)
+        && (!('guru_fleksibel' in data) || data.guru_fleksibel is bool)
+        && (!('aktif' in data) || data.aktif is bool);
+    }
+
+    function isValidOverride(data) {
+      return data.keys().hasAll(['tanggal', 'activity_id', 'alasan'])
+        && data.keys().hasOnly(['tanggal', 'activity_id', 'alasan', 'program_id', 'unit'])
+        && data.tanggal is string
+        && data.tanggal.size() == 10
+        && data.tanggal.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.activity_id is string
+        && data.activity_id.size() >= 1
+        && data.activity_id.size() <= 128
+        && data.alasan is string
+        && data.alasan.size() >= 1
+        && data.alasan.size() <= 300
+        && (!('program_id' in data) || (data.program_id is string && data.program_id.size() >= 1 && data.program_id.size() <= 64))
+        && (!('unit' in data) || data.unit in ['ALL', 'putra', 'putri', 'semua']);
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['nama', 'email', 'role', 'unit', 'status_aktif'])
+        && data.keys().hasOnly([
+          'nama', 'email', 'role', 'unit', 'units', 'program_ids',
+          'status_aktif', 'child_nis', 'child_student_ids'
+        ])
+        && data.nama is string
+        && data.nama.size() >= 1
+        && data.nama.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 160
+        && data.role in ['admin', 'guru', 'wali_santri']
+        && data.unit in ['putra', 'putri']
+        && (!('units' in data) || (data.units is list && data.units.size() <= 2))
+        && (!('program_ids' in data) || (data.program_ids is list && data.program_ids.size() <= 20))
+        && data.status_aktif is bool
+        && (!('child_nis' in data) || (data.child_nis is string && data.child_nis.size() <= 32))
+        && (!('child_student_ids' in data) || (data.child_student_ids is list && data.child_student_ids.size() <= 20));
+    }
+
+    function isValidAttendanceLog(data) {
+      return data.keys().hasAll([
+          'tanggal',
+          'activity_id',
+          'schedule_id',
+          'target_grup',
+          'guru_terjadwal_id',
+          'guru_pengisi_id',
+          'is_pengganti',
+          'alasan_ganti',
+          'tidak_hadir',
+          'absent_ids',
+          'foto_url',
+          'foto_thumb',
+          'waktu_kirim'
+        ])
+        && data.keys().hasOnly([
+          'tanggal',
+          'activity_id',
+          'schedule_id',
+          'target_grup',
+          'unit',
+          'program_id',
+          'subject_id',
+          'jp_weight',
+          'target_category_id',
+          'guru_terjadwal_id',
+          'guru_pengisi_id',
+          'guru_pengisi_nama',
+          'is_pengganti',
+          'alasan_ganti',
+          'tidak_hadir',
+          'absent_ids',
+          'catatan',
+          'jurnal_materi',
+          'jurnal_referensi',
+          'jurnal_tindak_lanjut',
+          'foto_url',
+          'foto_thumb',
+          'waktu_kirim'
+        ])
+        && data.tanggal is string
+        && data.tanggal.size() == 10
+        && data.tanggal.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.activity_id is string
+        && data.activity_id.size() >= 1
+        && data.activity_id.size() <= 128
+        && data.schedule_id is string
+        && data.schedule_id.size() >= 1
+        && data.schedule_id.size() <= 128
+        && data.target_grup is string
+        && data.target_grup.size() >= 1
+        && data.target_grup.size() <= 120
+        && (!('unit' in data) || data.unit in ['putra', 'putri', 'semua'])
+        && (!('program_id' in data) || (data.program_id is string && data.program_id.size() >= 1 && data.program_id.size() <= 64))
+        && (!('subject_id' in data) || (data.subject_id is string && data.subject_id.size() >= 1 && data.subject_id.size() <= 128))
+        && (!('jp_weight' in data) || (data.jp_weight is number && data.jp_weight >= 1 && data.jp_weight <= 12))
+        && (!('target_category_id' in data) || (data.target_category_id is string && data.target_category_id.size() >= 1 && data.target_category_id.size() <= 64))
+        && data.guru_terjadwal_id is string
+        && data.guru_terjadwal_id.size() >= 1
+        && data.guru_terjadwal_id.size() <= 128
+        && data.guru_pengisi_id is string
+        && data.guru_pengisi_id.size() >= 1
+        && data.guru_pengisi_id.size() <= 128
+        && (!('guru_pengisi_nama' in data) || (data.guru_pengisi_nama is string && data.guru_pengisi_nama.size() <= 120))
+        && data.is_pengganti is bool
+        && data.alasan_ganti is string
+        && data.alasan_ganti.size() <= 300
+        && data.tidak_hadir is map
+        && data.tidak_hadir.size() <= 1200
+        && data.absent_ids is list
+        && data.absent_ids.size() <= 1200
+        && (!('catatan' in data) || (data.catatan is string && data.catatan.size() <= 1000))
+        && (!('jurnal_materi' in data) || (data.jurnal_materi is string && data.jurnal_materi.size() <= 1000))
+        && (!('jurnal_referensi' in data) || (data.jurnal_referensi is string && data.jurnal_referensi.size() <= 300))
+        && (!('jurnal_tindak_lanjut' in data) || (data.jurnal_tindak_lanjut is string && data.jurnal_tindak_lanjut.size() <= 500))
+        && data.foto_url is string
+        && data.foto_url.size() <= 300000
+        && data.foto_thumb is string
+        && data.foto_thumb.size() <= 100000
+        && data.waktu_kirim is string
+        && data.waktu_kirim.size() <= 32;
+    }
+
+    function isValidMonthKey(key) {
+      return key is string
+        && key.size() == 7
+        && key.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+
+    function isValidRecapDocId(recapId) {
+      return recapId is string
+        && recapId.size() >= 7
+        && recapId.size() <= 96
+        && recapId.matches('^[0-9]{4}-[0-9]{2}(_[a-zA-Z0-9_\\-]+_(putra|putri|semua))?$');
+    }
+
+    function isValidMonthlyRecap(data, recapId) {
+      return data.keys().hasAll(['month', 'updated_at', 'logs'])
+        && data.keys().hasOnly(['month', 'updated_at', 'logs', 'program_id', 'unit'])
+        && isValidMonthKey(data.month)
+        && recapId.matches('^' + data.month + '.*$')
+        && data.updated_at is string
+        && data.updated_at.size() >= 1
+        && data.updated_at.size() <= 32
+        && (!('program_id' in data) || (data.program_id is string && data.program_id.size() >= 1 && data.program_id.size() <= 64))
+        && (!('unit' in data) || data.unit in ['putra', 'putri', 'semua'])
+        && data.logs is map
+        && data.logs.size() <= 4000;
+    }
+
+    function isValidMonthlyJournal(data) {
+      return data.keys().hasAll(['month', 'updated_at', 'entries'])
+        && data.keys().hasOnly(['month', 'updated_at', 'entries', 'program_id', 'unit'])
+        && isValidMonthKey(data.month)
+        && data.updated_at is string
+        && data.updated_at.size() >= 1
+        && data.updated_at.size() <= 32
+        && (!('program_id' in data) || (data.program_id is string && data.program_id.size() >= 1 && data.program_id.size() <= 64))
+        && (!('unit' in data) || data.unit in ['putra', 'putri', 'semua'])
+        && data.entries is map
+        && data.entries.size() <= 4000;
+    }
+
+    function isValidSubjectProgress(data) {
+      return data.keys().hasAll(['program_id', 'updated_at', 'latest'])
+        && data.keys().hasOnly(['program_id', 'unit', 'updated_at', 'latest'])
+        && data.program_id is string
+        && data.program_id.size() >= 1
+        && data.program_id.size() <= 64
+        && (!('unit' in data) || data.unit in ['putra', 'putri', 'semua'])
+        && data.updated_at is string
+        && data.updated_at.size() >= 1
+        && data.updated_at.size() <= 32
+        && data.latest is map
+        && data.latest.size() <= 2000;
+    }
+
+    function isValidPeriodSummary(data) {
+      return data.keys().hasAll(['period_id', 'program_id', 'closed_at', 'students'])
+        && data.keys().hasOnly([
+          'period_id',
+          'program_id',
+          'nama_periode',
+          'closed_at',
+          'drive_archive_url',
+          'students'
+        ])
+        && data.period_id is string
+        && data.period_id.size() >= 1
+        && data.period_id.size() <= 64
+        && data.program_id is string
+        && data.program_id.size() >= 1
+        && data.program_id.size() <= 64
+        && (!('nama_periode' in data) || (data.nama_periode is string && data.nama_periode.size() <= 120))
+        && data.closed_at is string
+        && data.closed_at.size() >= 1
+        && data.closed_at.size() <= 32
+        && (!('drive_archive_url' in data) || (data.drive_archive_url is string && data.drive_archive_url.size() <= 500))
+        && data.students is map;
+    }
+
+    function isValidStudentArchive(data) {
+      return data.keys().hasAll(['year', 'updated_at', 'items'])
+        && data.keys().hasOnly([
+          'year',
+          'updated_at',
+          'drive_archive_url',
+          'items'
+        ])
+        && data.year is string
+        && data.year.size() >= 1
+        && data.year.size() <= 32
+        && data.updated_at is string
+        && data.updated_at.size() >= 1
+        && data.updated_at.size() <= 32
+        && (!('drive_archive_url' in data) || (data.drive_archive_url is string && data.drive_archive_url.size() <= 500))
+        && data.items is list
+        && data.items.size() <= 2000;
+    }
+
+    // ==========================================
+    // COLLECTION RULES
+    // ==========================================
+
+    // Versi bundel master (dibaca Guru, Admin, dan Portal Wali untuk cek cache)
+    match /app_metadata/{docId} {
+      allow get: if docId == 'version';
+      allow create, update: if docId == 'version'
+        && isAdmin()
+        && isValidVersionDoc(incoming());
+    }
+
+    // Bundel tunggal santri, jadwal, kegiatan, direktori staf, & konfigurasi master (1 read per bundel)
+    match /master_bundles/{bundleId} {
+      allow get: if bundleId in ['students', 'schedules', 'config', 'activities']
+        || (bundleId == 'staff_directory' && isActiveStaff());
+      allow create, update: if isAdmin() && (
+        (bundleId in ['students', 'schedules', 'activities', 'staff_directory'] && isValidBundleDoc(incoming()))
+        || (bundleId == 'config' && isValidConfigBundleDoc(incoming()))
+      );
+    }
+
+    // Daftar kegiatan harian
+    match /activities/{activityId} {
+      allow list: if true;
+      allow get: if isValidId(activityId);
+      allow create, update: if isAdmin()
+        && isValidId(activityId)
+        && isValidActivity(incoming());
+      allow delete: if isAdmin() && isValidId(activityId);
+    }
+
+    // Jadwal libur aksidental (global, per program, per unit, atau per kegiatan)
+    match /schedule_overrides/{overrideId} {
+      allow list: if true;
+      allow get: if isValidId(overrideId);
+      allow create, update: if isAdmin()
+        && isValidId(overrideId)
+        && isValidOverride(incoming());
+      allow delete: if isAdmin() && isValidId(overrideId);
+    }
+
+    // Profil pengguna (email & peran hanya boleh dibaca pengguna terkait atau staf aktif)
+    match /users/{userId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && (request.auth.uid == userId || isActiveStaff());
+      allow list: if isActiveStaff();
+      allow create, update: if isAdmin()
+        && isValidId(userId)
+        && isValidUserProfile(incoming());
+      allow delete: if isAdmin()
+        && isValidId(userId)
+        && request.auth.uid != userId;
+    }
+
+    // Log absensi harian (ID deterministik: YYYY-MM-DD_scheduleId)
+    match /attendance_logs/{logId} {
+      allow list: if true;
+      allow get: if isValidId(logId);
+      allow create: if isActiveStaff()
+        && isValidId(logId)
+        && isValidAttendanceLog(incoming())
+        && (isAdmin() || incoming().guru_pengisi_id == request.auth.uid);
+      allow update: if isActiveStaff()
+        && isValidId(logId)
+        && isValidAttendanceLog(incoming())
+        && (
+          isAdmin()
+          || existing().guru_pengisi_id == request.auth.uid
+          || existing().guru_terjadwal_id == request.auth.uid
+        );
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // Rekap bulanan ringan (ID: YYYY-MM atau YYYY-MM_{programId}_{unit})
+    match /monthly_recaps/{recapId} {
+      allow get: if isActiveStaff() && isValidRecapDocId(recapId);
+      allow create, update: if isActiveStaff()
+        && isValidRecapDocId(recapId)
+        && isValidMonthlyRecap(incoming(), recapId);
+      allow delete: if isAdmin() && isValidRecapDocId(recapId);
+    }
+
+    // Jurnal KBM & catatan internal bulanan (khusus staf aktif — tidak pernah publik ke Portal Wali)
+    match /monthly_journals/{journalId} {
+      allow get, list: if isActiveStaff() && isValidId(journalId);
+      allow create, update: if isActiveStaff()
+        && isValidId(journalId)
+        && isValidMonthlyJournal(incoming());
+      allow delete: if isAdmin() && isValidId(journalId);
+    }
+
+    // Progres capaian mata pelajaran / kitab per kelas (khusus staf aktif)
+    match /subject_progress/{progressId} {
+      allow get, list: if isActiveStaff() && isValidId(progressId);
+      allow create, update: if isActiveStaff()
+        && isValidId(progressId)
+        && isValidSubjectProgress(incoming());
+      allow delete: if isAdmin() && isValidId(progressId);
+    }
+
+    // Ringkasan tutup buku periode tahun ajaran per program (dibaca Staf & Portal Wali untuk riwayat santri)
+    match /period_summaries/{summaryId} {
+      allow list: if true;
+      allow get: if isValidId(summaryId);
+      allow create, update: if isAdmin()
+        && isValidId(summaryId)
+        && isValidPeriodSummary(incoming());
+      allow delete: if isAdmin() && isValidId(summaryId);
+    }
+
+    // Arsip santri lulus / boyong (memisahkan data historis dari bundel aktif)
+    match /student_archives/{archiveId} {
+      allow get, list: if isActiveStaff() && isValidId(archiveId);
+      allow create, update: if isAdmin()
+        && isValidId(archiveId)
+        && isValidStudentArchive(incoming());
+      allow delete: if isAdmin() && isValidId(archiveId);
+    }
+  }
+}

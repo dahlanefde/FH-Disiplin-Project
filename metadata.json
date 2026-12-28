@@ -1,0 +1,6 @@
+{
+  "name": "FH Disiplin — Sistem Absensi Pondok Pesantren",
+  "description": "Sistem Absensi Santri Pondok Pesantren mobile-first dengan mode lokal offline dan sinkronisasi Firebase hemat kuota.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
